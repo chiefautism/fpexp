@@ -12,6 +12,7 @@ import ast
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
+import hashlib
 import random
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -43,6 +44,10 @@ def _var_residue(kind: int, tag: int, chain_idx: int, level: int, p: int) -> int
     h1 = (tag + 1) * 6364136223846793005 + (kind + 1) * 1442695040888963407
     h2 = h1 + (chain_idx + 3) * 2685821657736338717 + (level + 7) * 982451653
     return (h2 % (p - 5)) + 3
+
+
+def _name_tag(name: str) -> int:
+    return int.from_bytes(hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest(), "little")
 
 
 def _qrat_mod(q: Fraction, p: int) -> int:
@@ -424,72 +429,85 @@ def _bind_logs(matrix: Sequence[Sequence[int]], ir: SymIR) -> SymIR:
     return ir
 
 
-def eval_mod(chain_idx: int, level: int, ir: SymIR) -> int:
+def eval_mod(chain_idx: int, level: int, ir: SymIR, var_tags: Optional[Sequence[int]] = None) -> int:
     primes, gens = PRIME_CHAINS[chain_idx]
     p = primes[level]
     if isinstance(ir, Const):
         return _qrat_mod(ir.q, p)
     if isinstance(ir, Var):
-        return _var_residue(1, ir.idx, chain_idx, level, p)
+        tag = var_tags[ir.idx] if var_tags is not None else ir.idx
+        return _var_residue(1, tag, chain_idx, level, p)
     if isinstance(ir, LogAtom):
         return _var_residue(2, ir.idx, chain_idx, level, p)
     if isinstance(ir, LogExpr):
         if isinstance(ir.arg, Var):
-            return _var_residue(3, ir.arg.idx, chain_idx, level, p)
+            tag = var_tags[ir.arg.idx] if var_tags is not None else ir.arg.idx
+            return _var_residue(3, tag, chain_idx, level, p)
         raise DiscreteLogBoundaryError("log(A + B) hits F_p discrete-log barrier")
     if isinstance(ir, Neg):
-        return (-eval_mod(chain_idx, level, ir.a)) % p
+        return (-eval_mod(chain_idx, level, ir.a, var_tags)) % p
     if isinstance(ir, Inv):
-        return pow(eval_mod(chain_idx, level, ir.a), p - 2, p)
+        return pow(eval_mod(chain_idx, level, ir.a, var_tags), p - 2, p)
     if isinstance(ir, Add):
-        return (eval_mod(chain_idx, level, ir.a) + eval_mod(chain_idx, level, ir.b)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags) + eval_mod(chain_idx, level, ir.b, var_tags)) % p
     if isinstance(ir, Sub):
-        return (eval_mod(chain_idx, level, ir.a) - eval_mod(chain_idx, level, ir.b)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags) - eval_mod(chain_idx, level, ir.b, var_tags)) % p
     if isinstance(ir, Mul):
-        return (eval_mod(chain_idx, level, ir.a) * eval_mod(chain_idx, level, ir.b)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags) * eval_mod(chain_idx, level, ir.b, var_tags)) % p
     if isinstance(ir, Div):
-        return (eval_mod(chain_idx, level, ir.a) * pow(eval_mod(chain_idx, level, ir.b), p - 2, p)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags) * pow(eval_mod(chain_idx, level, ir.b, var_tags), p - 2, p)) % p
     if isinstance(ir, PowNat):
-        return pow(eval_mod(chain_idx, level, ir.a), ir.k, p)
+        return pow(eval_mod(chain_idx, level, ir.a, var_tags), ir.k, p)
     if isinstance(ir, Exp):
-        return pow(gens[level], eval_mod(chain_idx, level - 1, ir.a), p)
+        return pow(gens[level], eval_mod(chain_idx, level - 1, ir.a, var_tags), p)
     raise TypeError(ir)
 
 
-def eval_dual(chain_idx: int, level: int, ir: SymIR, diff_var: int) -> Tuple[Optional[int], int]:
+def eval_dual(
+    chain_idx: int,
+    level: int,
+    ir: SymIR,
+    diff_var: int,
+    var_tags: Optional[Sequence[int]] = None,
+) -> Tuple[Optional[int], int]:
     """Forward-mode AD mod p_level: d/dx log(A + B) = (A' + B') / (A + B) without discrete log."""
     primes, gens = PRIME_CHAINS[chain_idx]
     p = primes[level]
     if isinstance(ir, Const):
         return (_qrat_mod(ir.q, p), 0)
     if isinstance(ir, Var):
-        return (_var_residue(1, ir.idx, chain_idx, level, p), int(ir.idx == diff_var))
+        tag = var_tags[ir.idx] if var_tags is not None else ir.idx
+        return (_var_residue(1, tag, chain_idx, level, p), int(ir.idx == diff_var))
     if isinstance(ir, LogAtom):
         return (_var_residue(2, ir.idx, chain_idx, level, p), 0)
     if isinstance(ir, LogExpr):
-        va, da = eval_dual(chain_idx, level, ir.arg, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.arg, diff_var, var_tags)
         if va is None:
             raise DiscreteLogBoundaryError("nested log(A + log(B + C))")
-        v_log = _var_residue(3, ir.arg.idx, chain_idx, level, p) if isinstance(ir.arg, Var) else None
+        if isinstance(ir.arg, Var):
+            tag = var_tags[ir.arg.idx] if var_tags is not None else ir.arg.idx
+            v_log = _var_residue(3, tag, chain_idx, level, p)
+        else:
+            v_log = None
         return (v_log, (da * pow(va, p - 2, p)) % p)
     if isinstance(ir, Neg):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
         return (None if va is None else (-va) % p, (-da) % p)
     if isinstance(ir, Inv):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
         if va is None:
             raise DiscreteLogBoundaryError("inverse of log(A + B)")
         inv = pow(va, p - 2, p)
         return (inv, (-da * inv % p) * inv % p)
     if isinstance(ir, (Add, Sub)):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var)
-        vb, db = eval_dual(chain_idx, level, ir.b, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags)
         if isinstance(ir, Add):
             return (None if (va is None or vb is None) else (va + vb) % p, (da + db) % p)
         return (None if (va is None or vb is None) else (va - vb) % p, (da - db) % p)
     if isinstance(ir, Mul):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var)
-        vb, db = eval_dual(chain_idx, level, ir.b, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags)
         if va is not None and vb is not None:
             return ((va * vb) % p, (da * vb + va * db) % p)
         if va is not None and da == 0:
@@ -498,8 +516,8 @@ def eval_dual(chain_idx: int, level: int, ir: SymIR, diff_var: int) -> Tuple[Opt
             return (None, (da * vb) % p)
         raise DiscreteLogBoundaryError("non-linear product with log(A + B)")
     if isinstance(ir, Div):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var)
-        vb, db = eval_dual(chain_idx, level, ir.b, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags)
         if vb is None:
             raise DiscreteLogBoundaryError("division by log(A + B)")
         inv_b = pow(vb, p - 2, p)
@@ -509,7 +527,7 @@ def eval_dual(chain_idx: int, level: int, ir: SymIR, diff_var: int) -> Tuple[Opt
             return (None, (da * inv_b) % p)
         raise DiscreteLogBoundaryError("division of log(A + B) by variable term")
     if isinstance(ir, PowNat):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
         if ir.k == 0:
             return (1, 0)
         if ir.k == 1:
@@ -518,8 +536,8 @@ def eval_dual(chain_idx: int, level: int, ir: SymIR, diff_var: int) -> Tuple[Opt
             raise DiscreteLogBoundaryError("power of log(A + B)")
         return (pow(va, ir.k, p), (ir.k * pow(va, ir.k - 1, p) * da) % p)
     if isinstance(ir, Exp):
-        ep = pow(gens[level], eval_mod(chain_idx, level - 1, ir.a), p)
-        _, du = eval_dual(chain_idx, level, ir.a, diff_var)
+        ep = pow(gens[level], eval_mod(chain_idx, level - 1, ir.a, var_tags), p)
+        _, du = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
         return (ep, (ep * du) % p)
     raise TypeError(ir)
 
@@ -587,10 +605,11 @@ def _compile(exprs: Sequence[str]) -> Tuple[List[SymIR], List[int], List[str], i
 
 def fingerprint(expr: str, level: int = 4) -> Tuple[int, ...]:
     """Dual Cunningham-chain modular fingerprint in O(|AST|)."""
-    syms, _, _, depth = _compile([expr])
+    syms, _, var_names, depth = _compile([expr])
     if depth > level:
         raise ValueError(f"exp depth {depth} exceeds level {level}")
-    return tuple(eval_mod(ci, level, syms[0]) for ci in range(len(PRIME_CHAINS)))
+    vtags = [_name_tag(v) for v in var_names]
+    return tuple(eval_mod(ci, level, syms[0], vtags) for ci in range(len(PRIME_CHAINS)))
 
 
 def grad_fingerprint(expr: str, level: int = 4) -> Tuple[Tuple[int, ...], ...]:
@@ -598,8 +617,10 @@ def grad_fingerprint(expr: str, level: int = 4) -> Tuple[Tuple[int, ...], ...]:
     syms, _, var_names, depth = _compile([expr])
     if depth > level:
         raise ValueError(f"exp depth {depth} exceeds level {level}")
+    vtags = [_name_tag(v) for v in var_names]
+    order = sorted(range(len(var_names)), key=var_names.__getitem__)
     return tuple(
-        tuple(eval_dual(ci, level, syms[0], vi)[1] for vi in range(len(var_names)))
+        tuple(eval_dual(ci, level, syms[0], vi, vtags)[1] for vi in order)
         for ci in range(len(PRIME_CHAINS))
     )
 
@@ -618,11 +639,18 @@ def equivalent(expr_a: str, expr_b: str) -> bool:
         return _same_anchor(ir_a, ir_b, len(var_names), atoms)
 
 
-def deduplicate(expressions: Iterable[str]) -> List[str]:
-    """Deduplicate formulas in O(1) hash-table time per formula."""
+def deduplicate(expressions: Iterable[str], level: int = 4) -> List[str]:
+    """Deduplicate formulas in O(1) hash-table time per formula using a shared basis."""
+    expr_list = list(expressions)
+    if not expr_list:
+        return []
+    syms, _, var_names, depth = _compile(expr_list)
+    if depth > level:
+        raise ValueError(f"exp depth {depth} exceeds level {level}")
+    vtags = [_name_tag(v) for v in var_names]
     seen, unique = set(), []
-    for expr in expressions:
-        fp = fingerprint(expr)
+    for expr, sym in zip(expr_list, syms):
+        fp = tuple(eval_mod(ci, level, sym, vtags) for ci in range(len(PRIME_CHAINS)))
         if fp not in seen:
             seen.add(fp)
             unique.append(expr)
@@ -657,4 +685,15 @@ if __name__ == "__main__":
     assert equivalent("-log(sigmoid(x))", "log(1 + exp(-x))")
     assert equivalent("log(x**2 - 1)", "log(x - 1) + log(x + 1)")
     assert unimodular_row_basis([[60000], [120000]], 1) == ([[60000]], [[1], [2]])
+
+    # Order-invariant variable hashing and shared-basis batch deduplication
+    assert fingerprint("x - y") == fingerprint("-y + x")
+    assert fingerprint("x - y") != fingerprint("y - x")
+    assert fingerprint("x + 1") != fingerprint("y + 1")
+    assert grad_fingerprint("log(1 + exp(x + 2*y))") == grad_fingerprint("log(1 + exp(2*y + x))")
+    assert deduplicate(["log(12)", "2 * log(2) + log(3)", "x - y", "-y + x", "y - x"]) == [
+        "log(12)",
+        "x - y",
+        "y - x",
+    ]
     print("exp_ring.py: ok")
