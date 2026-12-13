@@ -1,28 +1,21 @@
 # fpexp
 
-check if two expressions with `exp`, `log`, and `softmax` are mathematically equal by evaluating them modulo a prime number
+identity testing for expressions with `exp`, `log`, and multi-layer `softmax` via modular evaluation over finite fields
 
-normally you either run symbolic simplification (`sympy`, which hangs on nested `exp`/`log`) or test random floats (which breaks from rounding error). with schanuel's theorem proved (`openai/math`, dec 2026), reducing exponents to independent terms guarantees there are no hidden cancellations, so a plain integer check `mod p` gives an exact answer
+- paper: [`paper/fpexp.pdf`](paper/fpexp.pdf)
+- lean 4 proofs: [`lean/SchanuelPIT.lean`](lean/SchanuelPIT.lean), [`lean/OAIBridge.lean`](lean/OAIBridge.lean)
+- lean 4 tactic: [`lean/ExpRing.lean`](lean/ExpRing.lean)
 
-paper: [`paper/fpexp.pdf`](paper/fpexp.pdf)  
-lean 4 proof: [`lean/SchanuelPIT.lean`](lean/SchanuelPIT.lean)  
-openai/math bridge: [`lean/OAIBridge.lean`](lean/OAIBridge.lean)  
-lean 4 tactic: [`lean/ExpRing.lean`](lean/ExpRing.lean)
+### algorithms (pure python, zero dependencies)
 
-- [`algorithms/exp_ring.py`](algorithms/exp_ring.py): direct Python port of `lean/ExpRing.lean` (factorization-free coprime log basis via `ppio`, jet log-gradient extraction, dual 5-level Cunningham prime chains, unimodular $\mathbb{Z}$-lattice reduction, and mod-$p$ forward-mode AD for `log(A + B)` like `softplus` and `logsumexp`)
-- [`algorithms/formula_hash.py`](algorithms/formula_hash.py): hashes formulas with `exp`, `log`, `tanh`, `sigmoid` into integers to deduplicate equivalent formulas in $O(|\text{AST}|)$, with automatic mod-$p$ dual-number fallback for `log(A + B)`
-- [`algorithms/zero_test.py`](algorithms/zero_test.py): checks if a constant expression built from `exp`, `log`, `pi`, and powers is equal to zero
-- [`algorithms/softmax_verifier.py`](algorithms/softmax_verifier.py): checks if two multi-layer `softmax` attention blocks on exact `fp16`/`fp32` rational weights and input $X$ produce the exact same output (previous verifiers stopped at depth 1)
-- [`algorithms/shannon_dispersion.py`](algorithms/shannon_dispersion.py): checks when shannon channel dispersion (varentropy) simplifies to an exact fraction or algebraic number
-- [`lean/OAIBridge.lean`](lean/OAIBridge.lean): plugs `OAI.NumberTheory.Transcendence.schanuel` from `openai/math` straight into `SchanuelPIT.lean` with zero adapter glue
-- [`lean/ExpRing.lean`](lean/ExpRing.lean): `exp_ring` tactic for lean 4 that closes nested `Real.exp`, `Real.log`, `sinh`, `cosh`, and `tanh` goals where `ring` fails, with instant `mod p` refutation on false goals
-
-pure python, zero dependencies
+- [`algorithms/exp_ring.py`](algorithms/exp_ring.py) — python port of `ExpRing.lean`: O(|AST|) fingerprinting and equivalence for nested `exp`/`log`/`sinh`/`cosh`/`tanh`/`sigmoid` via dual Cunningham prime chains + forward-mode AD mod $p$ for `log(A + B)` (`softplus`, `logsumexp`, `log-softmax`)
+- [`algorithms/zero_test.py`](algorithms/zero_test.py) — factorization-free coprime log basis (Bernstein `ppio`), deterministic $\mathsf{P}$ zero-test for log polynomials, and $\mathsf{coRP}$ zero-test for mixed log-exp circuits (Theorem 2)
+- [`algorithms/softmax_verifier.py`](algorithms/softmax_verifier.py) — $\mathsf{BPP}$ equivalence verifier for $L$-layer causal/full Softmax attention stacks on exact rational / FP32 weights and input $X$ (Theorem 4)
+- [`algorithms/shannon_dispersion.py`](algorithms/shannon_dispersion.py) — exact algebraicity and equality tests for natural/binary varentropy and $\mathrm{BSC}(q)$ capacity–dispersion transcendence degree (Theorem 5.2)
 
 ```bash
-python3 algorithms/exp_ring.py
-python3 algorithms/formula_hash.py
 python3 algorithms/zero_test.py
+python3 algorithms/exp_ring.py
 python3 algorithms/softmax_verifier.py
 python3 algorithms/shannon_dispersion.py
 ```
