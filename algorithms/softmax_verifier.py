@@ -99,44 +99,39 @@ def rational_reconstruct(a: int, p: int, bound: int) -> Optional[Fraction]:
 
 
 def rref_mod(vectors: Sequence[Sequence[int]], p: int) -> Tuple[List[int], List[List[int]]]:
-    """Gaussian elimination over F_p extracting basis column indices and coordinate matrix."""
+    """Single-pass RREF over F_p extracting basis column indices and coordinate matrix."""
+    m = len(vectors)
     dim = len(vectors[0])
+    mat = [[vectors[c][r] % p for c in range(m)] for r in range(dim)]
     basis_idx: List[int] = []
-    basis_vecs: List[List[int]] = []
-    pivots: List[Tuple[int, List[int]]] = []
-
-    for idx, vec in enumerate(vectors):
-        row = [x % p for x in vec]
-        for p_col, p_row in pivots:
-            fac = row[p_col]
-            if fac:
-                for c in range(dim):
-                    row[c] = (row[c] - fac * p_row[c]) % p
-        nz = next((c for c in range(dim) if row[c] != 0), None)
-        if nz is not None:
-            inv = pow(row[nz], p - 2, p)
-            pivots.append((nz, [(x * inv) % p for x in row]))
-            basis_idx.append(idx)
-            basis_vecs.append([x % p for x in vec])
-
-    u = len(basis_idx)
-    coords: List[List[int]] = []
-    for vec in vectors:
-        mat = [[basis_vecs[l][r] for l in range(u)] + [vec[r] % p] for r in range(dim)]
-        rp = 0
-        for col in range(u):
-            sel = next(r for r in range(rp, dim) if mat[r][col] != 0)
+    rp = 0
+    for col in range(m):
+        if rp >= dim:
+            break
+        sel = None
+        for r in range(rp, dim):
+            if mat[r][col] != 0:
+                sel = r
+                break
+        if sel is None:
+            continue
+        if sel != rp:
             mat[rp], mat[sel] = mat[sel], mat[rp]
-            inv = pow(mat[rp][col], p - 2, p)
-            for c2 in range(col, u + 1):
-                mat[rp][c2] = (mat[rp][c2] * inv) % p
-            for r in range(dim):
-                if r != rp and mat[r][col] != 0:
-                    fac = mat[r][col]
-                    for c2 in range(col, u + 1):
-                        mat[r][c2] = (mat[r][c2] - fac * mat[rp][c2]) % p
-            rp += 1
-        coords.append([mat[l][u] for l in range(u)])
+        inv = pow(mat[rp][col], p - 2, p)
+        row_p = mat[rp]
+        for c2 in range(col, m):
+            row_p[c2] = (row_p[c2] * inv) % p
+        for r in range(dim):
+            if r != rp:
+                fac = mat[r][col]
+                if fac != 0:
+                    row_r = mat[r]
+                    for c2 in range(col, m):
+                        row_r[c2] = (row_r[c2] - fac * row_p[c2]) % p
+        basis_idx.append(col)
+        rp += 1
+    u = len(basis_idx)
+    coords = [[mat[r][c] for r in range(u)] for c in range(m)]
     return basis_idx, coords
 
 
@@ -217,13 +212,28 @@ def verify_multilayer_softmax(
 
     # Maintain inductive representation across layers l = 1..L:
     # At step l, given modular assignment `y_vec` for independent generators of layers 1..l,
-    # `eval_hidden_up_to(l, y_vec, p)` returns (H_a, H_b) after layer l!
+    # `eval_prefix_mod(l, y_vec, p)` returns (H_a, H_b) after layer l.
+    # `layer_N_comb[ell - 1]` holds the M_scores exponent rows for layer ell+1 (ell >= 1).
+    # `layer_basis_score_idx[ell - 1]` holds the indices of the new basis logits at layer ell+1.
+    # `gen_scales[j]` tracks the rational rescaling factor on generator j's log after D_ell roots.
     layer_N_comb: List[List[List[int]]] = []
+    layer_basis_score_idx: List[List[int]] = []
     layer_root_D: List[int] = []
-    layer_u: List[int] = [1]  # Layer 1 uses 1 common dyadic base y_1 = exp(gamma1) (or 0 if d1==0)
+    layer_u: List[int] = [1]  # Layer 1 uses 1 common dyadic base y_1 = exp(gamma1)
+    gen_scales: List[Fraction] = [gamma1]
+
+    mat_cache: Dict[Tuple[int, int], ModMatrix] = {}
+
+    def mat_mod_cached(M: Matrix, p: int) -> ModMatrix:
+        key = (id(M), p)
+        cached = mat_cache.get(key)
+        if cached is None:
+            cached = _mat_mod(M, p)
+            mat_cache[key] = cached
+        return cached
 
     def apply_layer_mod(Hm: ModMatrix, lyr: AttentionLayer, row_exps: List[int], p: int) -> ModMatrix:
-        Um = matmul_mod(Hm, _mat_mod(lyr.W_V, p), p)
+        Um = matmul_mod(Hm, mat_mod_cached(lyr.W_V, p), p)
         d_u = len(Um[0])
         Cm = [[0] * d_u for _ in range(T)]
         off = 0
@@ -234,14 +244,29 @@ def verify_multilayer_softmax(
             zi = pow(sum(ws) % p, p - 2, p)
             for c in range(d_u):
                 Cm[i][c] = sum(ws[j] * Um[j][c] for j in range(j_end)) * zi % p
-        att_out = Cm if lyr.W_O is None else matmul_mod(Cm, _mat_mod(lyr.W_O, p), p)
-        res_out = Hm if lyr.W_res is None else matmul_mod(Hm, _mat_mod(lyr.W_res, p), p)
+        att_out = Cm if lyr.W_O is None else matmul_mod(Cm, mat_mod_cached(lyr.W_O, p), p)
+        res_out = Hm if lyr.W_res is None else matmul_mod(Hm, mat_mod_cached(lyr.W_res, p), p)
         return [[(res_out[i][c] + att_out[i][c]) % p for c in range(len(att_out[0]))] for i in range(T)]
 
-    def eval_prefix_mod(upto_layer: int, y_all: List[int], p: int) -> Tuple[ModMatrix, ModMatrix]:
+    def compute_layer_scores_mod(Ha: ModMatrix, Hb: ModMatrix, ell_idx: int, p: int) -> List[int]:
+        scores: List[int] = []
+        for Hm, lyr in ((Ha, layers_a[ell_idx]), (Hb, layers_b[ell_idx])):
+            Qm = matmul_mod(Hm, mat_mod_cached(lyr.W_Q, p), p)
+            Km = matmul_mod(Hm, mat_mod_cached(lyr.W_K, p), p)
+            KTm = [[Km[j][c] for j in range(T)] for c in range(len(Km[0]))]
+            Sm = matmul_mod(Qm, KTm, p)
+            for i in range(T):
+                j_end = (i + 1) if lyr.causal else T
+                for j in range(1, j_end):
+                    scores.append((Sm[i][j] - Sm[i][0]) % p)
+        return scores
+
+    def eval_prefix_mod(
+        upto_layer: int, y_all: List[int], p: int, collect_basis_logits: bool = False
+    ) -> Tuple[ModMatrix, ModMatrix, List[int]]:
         """Evaluates both stacks through `upto_layer` (1-indexed) modulo p."""
-        Ha = _mat_mod(X, p)
-        Hb = _mat_mod(X, p)
+        Ha = mat_mod_cached(X, p)
+        Hb = mat_mod_cached(X, p)
         half1 = len(N1) // 2
         y1 = y_all[0]
         y1i = pow(y1, p - 2, p)
@@ -249,17 +274,20 @@ def verify_multilayer_softmax(
         Ha = apply_layer_mod(Ha, layers_a[0], e1_all[:half1], p)
         Hb = apply_layer_mod(Hb, layers_b[0], e1_all[half1:], p)
 
+        basis_logits: List[int] = [_frac_mod(gen_scales[0], p)] if collect_basis_logits else []
         y_cursor = 1
         for ell in range(1, upto_layer):
             N_comb = layer_N_comb[ell - 1]
             u_ell = layer_u[ell]
-            # Basis generators for layer ell+1 are [prev_generators..., new_generators_for_ell+1]
+            if collect_basis_logits and u_ell > 0:
+                scores_ell = compute_layer_scores_mod(Ha, Hb, ell, p)
+                for offset_j, s_idx in enumerate(layer_basis_score_idx[ell - 1]):
+                    sc_mod = _frac_mod(gen_scales[y_cursor + offset_j], p)
+                    basis_logits.append((scores_ell[s_idx] * sc_mod) % p)
             cur_bases = y_all[: y_cursor + u_ell]
             cur_invs = [pow(y, p - 2, p) for y in cur_bases]
-            M_ell = len(N_comb) - len(cur_bases) + u_ell  # rows after basis anchors
-            # Wait: rows 1.. in N_comb correspond directly to the M_ell row-difference scores!
             exps_ell: List[int] = []
-            for row_e in N_comb[1:]:
+            for row_e in N_comb:
                 pr = 1
                 for b_i, e in enumerate(row_e):
                     if e != 0:
@@ -269,40 +297,41 @@ def verify_multilayer_softmax(
             Ha = apply_layer_mod(Ha, layers_a[ell], exps_ell[:half_e], p)
             Hb = apply_layer_mod(Hb, layers_b[ell], exps_ell[half_e:], p)
             y_cursor += u_ell
-        return Ha, Hb
+        return Ha, Hb, basis_logits
 
-    def eval_next_scores_mod(ell_idx: int, y_prev: List[int], p: int) -> List[int]:
-        Ha, Hb = eval_prefix_mod(ell_idx, y_prev, p)
-        scores: List[int] = []
-        for Hm, lyr in ((Ha, layers_a[ell_idx]), (Hb, layers_b[ell_idx])):
-            Qm = matmul_mod(Hm, _mat_mod(lyr.W_Q, p), p)
-            Km = matmul_mod(Hm, _mat_mod(lyr.W_K, p), p)
-            KTm = [[Km[j][c] for j in range(T)] for c in range(len(Km[0]))]
-            Sm = matmul_mod(Qm, KTm, p)
-            for i in range(T):
-                j_end = (i + 1) if lyr.causal else T
-                for j in range(1, j_end):
-                    scores.append((Sm[i][j] - Sm[i][0]) % p)
-        return scores
+    def eval_next_scores_and_prev_basis_mod(
+        ell_idx: int, y_prev: List[int], p: int
+    ) -> Tuple[List[int], List[int]]:
+        Ha, Hb, prev_basis = eval_prefix_mod(ell_idx, y_prev, p, collect_basis_logits=True)
+        scores = compute_layer_scores_mod(Ha, Hb, ell_idx, p)
+        return prev_basis, scores
 
     n_per_stack = (T * (T - 1) // 2) if causal else (T * (T - 1))
     M_scores = 2 * n_per_stack
 
-    # Inductively extract & certify Q-linear dependencies at layers 2..L
+    # Inductively extract & certify Q-linear dependencies at layers 2..L against ALL prior Z_{<l}
     for ell_idx in range(1, L):
         total_prev_gens = sum(layer_u)
         S_pts = M_scores + total_prev_gens + 6
-        g1_ker = _frac_mod(gamma1, p_ker)
-        # Column 0 is constant scale gamma1; columns 1..M_scores are Layer-(ell_idx+1) score diffs
-        cols_ker: List[List[int]] = [[g1_ker for _ in range(S_pts)]] + [[] for _ in range(M_scores)]
+        # Columns 0..total_prev_gens-1 are ALL prior basis exponents Z_{<ell+1};
+        # Columns total_prev_gens..total_prev_gens+M_scores-1 are Layer-(ell_idx+1) score diffs.
+        cols_ker: List[List[int]] = [[] for _ in range(total_prev_gens + M_scores)]
         for _ in range(S_pts):
             y_sample = [rng.randrange(2, p_ker - 1) for _ in range(total_prev_gens)]
-            s_vec = eval_next_scores_mod(ell_idx, y_sample, p_ker)
+            prev_vec, s_vec = eval_next_scores_and_prev_basis_mod(ell_idx, y_sample, p_ker)
+            for j in range(total_prev_gens):
+                cols_ker[j].append(prev_vec[j])
             for m in range(M_scores):
-                cols_ker[1 + m].append(s_vec[m])
+                cols_ker[total_prev_gens + m].append(s_vec[m])
 
         basis_idx, coords_mod = rref_mod(cols_ker, p_ker)
-        # Ensure column 0 (gamma1) is first basis vector; new independent Layer-(ell+1) logits are the rest
+        if basis_idx[:total_prev_gens] != list(range(total_prev_gens)):
+            return {
+                "equivalent": False,
+                "layers": L,
+                "rejected_at_layer": ell_idx + 1,
+                "reason": "prior_basis_rank_drop",
+            }
         rat_coords: List[List[Fraction]] = []
         for row_m in coords_mod:
             r_row: List[Fraction] = []
@@ -323,17 +352,15 @@ def verify_multilayer_softmax(
             for qr in r_row:
                 D_ell = math.lcm(D_ell, qr.denominator)
 
-        # Express every Layer-(ell+1) score difference in terms of [y_1^{1/D_ell}, new_basis_exps...]
-        # Note: coords_mod expresses col_k = sum_{b} (N_comb[k][b] / D_ell) * col_{basis_idx[b]}
-        # where basis_idx[0] == 0 (gamma1), and basis_idx[1..] are new Layer-(ell+1) independent logits!
-        u_new = len(basis_idx) - 1
+        new_score_basis = [idx - total_prev_gens for idx in basis_idx[total_prev_gens:]]
+        u_new = len(new_score_basis)
         N_comb_raw = [[int(qr * D_ell) for qr in r_row] for r_row in rat_coords]
 
         # Independent Las-Vegas certification of reconstructed relations modulo p_test
         y_sub_prev = [rng.randrange(2, p_test - 1) for _ in range(total_prev_gens)]
-        y_pow_prev = [pow(y_sub_prev[0], D_ell, p_test)] + y_sub_prev[1:]
-        actual_scores = eval_next_scores_mod(ell_idx, y_pow_prev, p_test)
-        all_actual = [_frac_mod(gamma1, p_test)] + actual_scores
+        y_pow_prev = [pow(y_sub_prev[j], D_ell, p_test) for j in range(total_prev_gens)]
+        prev_actual, actual_scores = eval_next_scores_and_prev_basis_mod(ell_idx, y_pow_prev, p_test)
+        all_actual = prev_actual + actual_scores
         basis_actual = [all_actual[idx] for idx in basis_idx]
         d_inv = pow(D_ell, p_test - 2, p_test)
         for col_i in range(len(all_actual)):
@@ -346,27 +373,25 @@ def verify_multilayer_softmax(
                     "reason": "las_vegas_relation_mismatch",
                 }
 
-        # Lift N_comb onto the accumulated generator tuple [y_1, (prev u_2..), (new u_new)]
-        # Column b=0 maps to generator 0 (gamma1/D_ell); columns b=1..u_new map to newly appended generators!
-        padded_N_comb: List[List[int]] = []
-        pad_zeros = [0] * (total_prev_gens - 1)
-        for row_raw in N_comb_raw:
-            padded_N_comb.append([row_raw[0]] + pad_zeros + row_raw[1:])
-        # Rescale any earlier layer's generator-0 exponent by D_ell because y_1 -> y_1^{D_ell}
+        # Rescale all earlier generators y_j -> y_j^{D_ell} when D_ell > 1
         if D_ell != 1:
             N1[:] = [e * D_ell for e in N1]
             for prev_N in layer_N_comb:
                 for prow in prev_N:
-                    prow[0] *= D_ell
-            gamma1 = gamma1 / D_ell
+                    for j in range(len(prow)):
+                        prow[j] *= D_ell
+            for j in range(total_prev_gens):
+                gen_scales[j] = gen_scales[j] / D_ell
 
-        layer_N_comb.append(padded_N_comb)
+        layer_N_comb.append(N_comb_raw[total_prev_gens:])
+        layer_basis_score_idx.append(new_score_basis)
         layer_root_D.append(D_ell)
         layer_u.append(u_new)
+        gen_scales.extend([Fraction(1, D_ell)] * u_new)
 
     # Final single-point modular comparison of Layer-L outputs modulo p_test
     y_final = [rng.randrange(2, p_test - 1) for _ in range(sum(layer_u))]
-    Out_a, Out_b = eval_prefix_mod(L, y_final, p_test)
+    Out_a, Out_b, _ = eval_prefix_mod(L, y_final, p_test)
     return {
         "equivalent": (Out_a == Out_b),
         "layers": L,
@@ -398,4 +423,26 @@ if __name__ == "__main__":
     stack_b_bug = [stack_b[0], stack_b[1], AttentionLayer(stack_b[2].W_Q, wk3_bug, stack_b[2].W_V, stack_b[2].W_O, causal=True)]
     res_bug = verify_multilayer_softmax(stack_a, stack_b_bug, X_in)
     assert res_bug["equivalent"] is False
+
+    # Cross-layer equivalence where Layer-3 logits match Layer-2 logits (requires Z_{<l} tracking)
+    Z4 = [[Fraction(0)] * 4 for _ in range(4)]
+    wq1, wk1, wv1, wo1 = rmat(4, 4), rmat(4, 4), rmat(4, 4), rmat(4, 4)
+    wq2, wk2 = rmat(4, 4), rmat(4, 4)
+    L1 = AttentionLayer(wq1, wk1, wv1, wo1, causal=True)
+    res_cross = verify_multilayer_softmax(
+        [L1, AttentionLayer(wq2, wk2, wv1, wo1, causal=True), AttentionLayer(wq2, wk2, Z4, Z4, causal=True)],
+        [L1, AttentionLayer(wq2, wk2, Z4, Z4, causal=True), AttentionLayer(wq2, wk2, wv1, wo1, causal=True)],
+        X_in,
+    )
+    assert res_cross["equivalent"] is True
+
+    # Non-trivial root denominator D_2 = 2 across layers 2 -> 3
+    wq2_half = [[v / 2 for v in row] for row in wq2]
+    res_root = verify_multilayer_softmax(
+        [L1, AttentionLayer(wq2, wk2, Z4, Z4, causal=True), AttentionLayer(wq2_half, wk2, wv1, wo1, causal=True)],
+        [L1, AttentionLayer(wq2_half, wk2, Z4, Z4, causal=True), AttentionLayer(wq2_half, wk2, wv1, wo1, causal=True)],
+        X_in,
+    )
+    assert res_root["equivalent"] is True
+    assert res_root["independent_generators_per_layer"] == [1, 6, 0]
     print("softmax_verifier.py: 3-layer causal Softmax self-tests passed.")
