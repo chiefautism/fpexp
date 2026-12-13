@@ -1,0 +1,172 @@
+\documentclass[11pt]{article}
+
+\usepackage{amsmath,amssymb,amsthm}
+\DeclareMathSizes{10.95}{10.95}{8}{8}
+\DeclareMathSizes{10}{10}{8}{8}
+\DeclareMathSizes{9}{9}{8}{8}
+\usepackage{microtype}
+\usepackage[margin=1.05in]{geometry}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=black,pdftitle={Identity Testing via Schanuel's Theorem},pdfauthor={Chief of Autism}]{hyperref}
+
+\author{Chief of Autism\\[3pt]{\normalsize\href{https://chiefofautism.com}{\texttt{chiefofautism.com}}}}
+\title{Identity Testing via Schanuel's Theorem}
+\date{December 13, 2026}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\Qbar}{\overline{\Q}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\C}{\mathbb{C}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\F}{\mathbb{F}}
+\DeclareMathOperator{\trdeg}{trdeg}
+\DeclareMathOperator{\Log}{Log}
+\DeclareMathOperator{\spn}{span}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+By Schanuel's theorem, if $z_1,\dots,z_n \in \C$ are $\Q$-linearly independent such that $z_i$ and $e^{z_i}$ lie in $K(g_1,\dots,g_n)$ over an algebraic extension $K/\Q$, then $g_1,\dots,g_n$ are algebraically independent over $K$. Zero-testing in $K[g_1,\dots,g_n]$ therefore reduces to modular Schwartz--Zippel polynomial identity testing. We record three consequences: $\mathsf{coRP}$ zero-testing for mixed logarithm--exponential--power circuits (and factorization-free deterministic $\mathsf{P}$ for bounded-degree logarithmic polynomials over $\Q_{>0}$), $\mathsf{BPP}$ equivalence testing for multi-layer Softmax attention circuits beyond exponential depth~$1$, and exact transcendence dichotomies for $\ell_2$-regularized logistic loss and second-order Shannon channel dispersion.
+\end{abstract}
+
+\section{Algebraic independence criterion}
+
+Let $S(n)$ denote Schanuel's theorem~\cite{OAI26}: for $z_1,\dots,z_n \in \C$ linearly independent over $\Q$,
+\[
+  \trdeg_{\Q} \Q(z_1,\dots,z_n, e^{z_1},\dots,e^{z_n}) \;\ge\; n.
+\]
+Prior zero-testing algorithms deduced from $S(n)$~\cite{MW96,Ric97} interleave high-precision numerical approximation with an unbounded search for polynomial witnesses certifying transcendence degree, yielding no elementary complexity bound. Whenever the circuit inputs lie in an $n$-generator extension matching the $\Q$-rank of the exponents, witness search is unnecessary.
+
+\begin{lemma}\label{lem:collapse}
+Let $K \subset \C$ be algebraic over $\Q$, and let $z_1,\dots,z_n \in \C$ be $\Q$-linearly independent. If $g_1,\dots,g_n \in \C$ satisfy $z_i, e^{z_i} \in K(g_1,\dots,g_n)$ for all $1 \le i \le n$, then $g_1,\dots,g_n$ are algebraically independent over $K$. In particular, for every $P \in K[X_1,\dots,X_n]$,
+\[
+  P(g_1,\dots,g_n) = 0 \quad\Longleftrightarrow\quad P \equiv 0.
+\]
+\end{lemma}
+
+\begin{proof}
+Since $K/\Q$ is algebraic, $\trdeg_{\Q} K = 0$. By $S(n)$ and $\Q(z, e^z) \subset E := K(g_1,\dots,g_n)$,
+\[
+  n \;\le\; \trdeg_{\Q} \Q(z, e^z) \;\le\; \trdeg_{\Q} E \;=\; \trdeg_{\Q} K + \trdeg_K E \;=\; \trdeg_K E \;\le\; n.
+\]
+An $n$-element generating set of an extension of transcendence degree $n$ is algebraically independent over $K$.
+\end{proof}
+
+Under Lemma~\ref{lem:collapse}, deciding whether an arithmetic circuit over $K$ vanishes at $(g_1,\dots,g_n)$ reduces to evaluating the circuit at random residues modulo a prime ideal $\mathfrak{p} \mid p$ of $\mathcal{O}_K$ of polynomial bit-length, as in $\mathsf{EquivSLP}$~\cite{IM83}.
+
+\section{Mixed log--exp--power circuits}
+
+Let $K = \Q(\theta)$ be a number field of degree $d$ containing $i$, equipped with a $\Q$-linear projection $\pi_0 : K \to \Q$ satisfying $\pi_0(1) = 1$. Let $C$ be a well-defined arithmetic circuit of size $s$ over $K$ applied to:
+\begin{enumerate}
+  \item logarithms $\ell_0 = i\pi = \Log(-1)$ and $\ell_i = \Log\alpha_i + 2\pi i k_i$ ($\alpha_i \in K^\times$, $k_i \in \Z$),
+  \item exponentials $e^{\beta_1},\dots,e^{\beta_t}$ ($\beta_k \in K$), and
+  \item powers $\alpha_i^{\delta_q} := e^{\delta_q \ell_i}$ ($\delta_q \in K$ with $\pi_0(\delta_q) \in \Z$).
+\end{enumerate}
+
+\begin{theorem}\label{thm:mixed}
+Deciding whether $C(\ell_0,\dots,\ell_m, e^{\beta_1},\dots,e^{\beta_t}, \{\alpha_i^{\delta_q}\}) = 0$ lies in $\mathsf{coRP}$. When $t = q = 0$, $\alpha_i \in \Q_{>0}$ have total bit-length $B$, and $C$ has bounded formal degree, zero-testing lies in deterministic $\mathsf{P}$ without integer factorization.
+\end{theorem}
+
+\begin{proof}
+Ge's lattice algorithm~\cite{Ge93} in $K^\times$ (or Bernstein's $O(B (\log B)^{O(1)})$ coprime-basis algorithm~\cite{Ber05} over $\Q_{>0}$), after subtracting integer $2\pi i$-windings, and Hermite normal form produce in deterministic polynomial time $M \in \Z^{(m+1)\times r}$ and $\Q$-linearly independent $L_1,\dots,L_r \in \C$ such that $e^{L_j} \in K^\times$ and $\ell_i = \sum_{j=1}^r M_{ij} L_j$.
+
+By Baker's theorem~\cite{Bak66}, $1, L_1,\dots,L_r$ are $K$-linearly independent, so the $\Q$-subspaces
+\[
+  V_\gamma = K \cdot 1, \qquad
+  V_L = \bigoplus_{j=1}^r \Q \cdot L_j, \qquad
+  V_\zeta = (\ker \pi_0) \otimes_{\Q} V_L
+\]
+form an internal direct sum $V_\gamma \oplus V_L \oplus V_\zeta \subset \C$. Taking integer-cleared $\Q$-bases $\gamma_1,\dots,\gamma_u \in V_\gamma$ for $\{\beta_k\}$ and $\zeta_1,\dots,\zeta_v \in V_\zeta$ for the $(\ker\pi_0)$-components of $\{\delta_q \ell_i\}$ gives a $\Q$-independent tuple $Z = (L, \gamma, \zeta)$ of length $n = r + u + v$. Because $\gamma_\ell, e^{L_j} \in K$ and $\zeta_h \in K[L_1,\dots,L_r]$, both $Z$ and $\exp(Z)$ lie in $K(G)$ for
+\[
+  G = (L_1,\dots,L_r,\; e^{\gamma_1},\dots,e^{\gamma_u},\; e^{\zeta_1},\dots,e^{\zeta_v}).
+\]
+By Lemma~\ref{lem:collapse}, $G$ is algebraically independent over $K$. Since $\pi_0(\delta_q) \in \Z$, each prefactor $(e^{L_j})^{\pi_0(\delta_q) M_{ij}}$ lies in $K^\times$ and is evaluated modulo $\mathfrak{p}$ by repeated squaring (half-integer $\pi_0(\delta_q) \in \frac12\Z$ over $\Q_{>0}$ instead introduces square-root radicals and reduces to $\mathsf{2\text{-}RIT}$, in $\mathsf{coRP}$ under GRH~\cite{BNSW22}). Thus $C$ defines a rational function in $G$ of degree $\le 2^{s + \operatorname{poly}(n)}$ and norm coefficient bit-length $\le d \cdot 2^{\operatorname{poly}(s,n,B)}$, whose vanishing is decided in $\mathsf{coRP}$ modulo a random prime ideal $\mathfrak{p}$ of polynomial bit-length. For bounded-degree polynomials in $\{\ln\alpha_i\}$ ($\alpha_i \in \Q_{>0}$), expanding directly in the basis $L_1,\dots,L_r$ decides vanishing in deterministic $\mathsf{P}$.
+\end{proof}
+
+\begin{remark}[Modular hashing via Cunningham chains]
+Because $\gcd(p, p-1) = 1$, no nontrivial homomorphism $(\F_p, +) \to (\F_p^\times, \times)$ exists inside a single prime field. For expressions of bounded exponential depth~$d$, choosing primes $p_0 \mid (p_1 - 1) \mid \dots \mid (p_d - 1)$ and elements $g_\ell \in (\F_{p_\ell})^\times$ of multiplicative order $p_{\ell-1}$ makes $u \bmod p_{\ell-1} \mapsto g_\ell^{u \bmod p_{\ell-1}} \bmod p_\ell$ an exact homomorphism on rational linear combinations in the exponent, while $\prod x_i^{e_i} \mapsto \sum e_i\,\phi(x_i) \bmod p_1$ hashes $\log$ on symbolic monomials in $O(1)$.
+\end{remark}
+
+\section{Multi-layer Softmax circuits}
+
+Li and Wu~\cite{LW26} gave a polynomial identity test for algebraic-exponential circuits of depth~$1$ ($\mathsf{AExp}^1$, forbidding nested $e^{e^x}$), motivated by equivalence verification in the Mirage GPU tensor superoptimizer. Lemma~\ref{lem:collapse} lifts the depth-$1$ restriction inductively across sequential Softmax layers.
+
+\begin{theorem}\label{thm:softmax}
+Fix $L \ge 2$. Let $\mathcal{T}_1, \mathcal{T}_2$ be two $L$-layer Softmax attention circuits (with residual connections and polynomial/linear projections) over $\Q$, evaluated on $X \in \Q^{T \times d}$ (given in binary or IEEE floating-point) with polynomially bounded inter-layer rational relation height at layers $\ell \ge 2$ (as in bounded-depth algebraic compiler rewrites on $\mathrm{FP16}/\mathrm{FP32}$ weights). Deciding $\mathcal{T}_1(X) = \mathcal{T}_2(X)$ lies in $\mathsf{BPP}$.
+\end{theorem}
+
+\begin{proof}
+Proceed by induction on the layer $\ell = 1,\dots,L$. At $\ell = 1$, subtracting row anchors and clearing denominators yields a $\Q$-independent basis $\gamma^{(1)}_1,\dots,\gamma^{(1)}_{u_1} \in \Q$ with $Y^{(1)} = (e^{\gamma^{(1)}_1},\dots,e^{\gamma^{(1)}_{u_1}})$ algebraically independent over $\Q$ by Lemma~\ref{lem:collapse}.
+
+Suppose before layer $\ell \ge 2$ we have $\Q$-independent exponents $Z_{<\ell}$ and algebraically independent generators $Y_{<\ell}$ over $\Q$ with $Z_{<\ell}, \exp(Z_{<\ell}) \in \Q(Y_{<\ell})$. Each row-anchored Layer-$\ell$ logit is a rational function $\Phi^{(\ell)}_m(Y_{<\ell}) \in \Q(Y_{<\ell})$ of formal degree $\le 2^{\operatorname{poly}}$. By algebraic independence of $Y_{<\ell}$, $\Q$-linear relations among $Z_{<\ell} \cup \{\Phi^{(\ell)}_m(Y_{<\ell})\}$ in $\C$ coincide with formal $\Q$-linear relations in $\Q(T)$. Sampling $\Phi^{(\ell)}$ at $\dim + O(1)$ random points modulo a prime $p_{\mathrm{ker}}$ of polynomial bit-length, computing the modular kernel, applying Euclidean rational reconstruction, and checking the reconstructed relations at a fresh prime $p_{\mathrm{test}}$ via Schwartz--Zippel produces in $\mathsf{BPP}$ a $\Q$-basis $\beta^{(\ell)}_1,\dots,\beta^{(\ell)}_{u_\ell}$ modulo $\spn_{\Q}(Z_{<\ell})$ (and rejects if the candidate exceeds the relation-height bound). After substituting $D_\ell$-th roots in $Y_{<\ell}$ to clear the common rational denominator $D_\ell$, Lemma~\ref{lem:collapse} applied to $Z_{\le \ell} = (Z_{<\ell}, \beta^{(\ell)})$ shows that $Y_{\le \ell} = (\widetilde{Y}_{<\ell}, e^{\beta^{(\ell)}_1},\dots,e^{\beta^{(\ell)}_{u_\ell}})$ is algebraically independent over $\Q$. At $\ell = L$, a single modular evaluation of $\mathcal{T}_1(X) - \mathcal{T}_2(X)$ in $\F_{p_{\mathrm{test}}}$ decides equality.
+\end{proof}
+
+\section{Regularized logistic loss and channel dispersion}
+
+Lemma~\ref{lem:collapse} also applies to optimization and finite-blocklength coding~\cite{PPV10} where Baker's theorem stops at degree~$1$.
+
+\begin{theorem}\label{thm:opt_info}\leavevmode
+\begin{enumerate}
+  \item Let $\theta^* \in (0,1)$ be the unique minimizer of $L(\theta) = \ln(1 + e^{-\theta}) + \frac{1}{2}\theta^2$, so $\theta^*(1 + e^{\theta^*}) = 1$ and $L(\theta^*) = -\theta^* + \frac{1}{2}(\theta^*)^2 - \ln\theta^*$. Then $\theta^*$ and $L(\theta^*)$ are algebraically independent over $\Qbar$.
+  \item For $p = (p_1,\dots,p_m) \in (\Qbar \cap \R_{>0})^m$ with $\sum_i p_i = 1$, natural varentropy $V_e(p) = \sum_i p_i(\ln p_i)^2 - H_e(p)^2$ is algebraic iff $p$ is uniform, while binary varentropy $V_2(p) = V_e(p)/(\ln 2)^2$ is algebraic iff $p_i / p_j \in 2^{\Q}$ for all $i, j$ (e.g.\ $p = (\frac16,\frac16,\frac13,\frac13)$ has transcendental $H_2(p) = \frac13 + \log_2 3$ and rational $V_2(p) = \frac29$). For a binary symmetric channel $\mathrm{BSC}(q)$ with $q \in \Q \cap (0,1)$, capacity and dispersion $(C_2, V_2)$ satisfy $\trdeg_{\Q}\Q(C_2, V_2) = \dim_{\Q}\spn_{\Q}\{\ln 2, \ln q, \ln(1-q)\} - 1$; in particular, for $q \ne \frac12$, $\trdeg_{\Q}\Q(C_2, V_2) = 2$ iff
+  \[
+    q \;\notin\; \left\{\frac{1}{2^k+1},\; \frac{2^k}{2^k+1} : k \ge 1\right\} \;\cup\; \left\{\frac{1}{2^k},\; \frac{2^k-1}{2^k} : k \ge 2\right\}.
+  \]
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+(1)~Since $e^{\theta^*} = (1-\theta^*)/\theta^* \in \Q(\theta^*)$, Lemma~\ref{lem:collapse} at $n=1$ gives $\theta^* \notin \Qbar$. If $a\theta^* + b\ln\theta^* = 0$ with $(a,b) \in \Z^2\setminus\{(0,0)\}$ and $a \ge 0$, signs on $(0,1)$ force $a, b > 0$ and $(1-\theta^*)^a (\theta^*)^{b-a} = 1$, contradicting $(1-\theta^*)^a(\theta^*)^{b-a} < 1$ for $b \ge a$ and contradicting $\theta^* \notin \Qbar$ via $(1-X)^a - X^{a-b} = 0$ for $b < a$. Lemma~\ref{lem:collapse} at $n=2$ for $z = (\theta^*, \ln\theta^*)$ and $g = (\theta^*, L(\theta^*))$ yields the result.
+
+(2)~Expanding $2V_e(p) = \sum_{i,j} p_i p_j (\ln p_i - \ln p_j)^2$ in a $\Q$-basis $\ell_0,\dots,\ell_s$ of logarithms of positive algebraic numbers with $\ell_0 = \ln 2$ (algebraically independent over $\Qbar$ by Lemma~\ref{lem:collapse}), $V_2(p) = c \in \Qbar$ forces $\sum_{i,j} p_i p_j (\sum_{k=0}^s (M_{ik}-M_{jk})X_k)^2 - 2c X_0^2 \equiv 0$. Setting $X_0 = 0$ and $X_k = \ell_k \in \R$ ($k \ge 1$) forces $M_{ik} = M_{jk}$ for all $k \ge 1$. For $\mathrm{BSC}(q)$ with $q = a/b$ in lowest terms, $u = \log_2\frac{1-q}{q}$ and $w = \log_2(1-q)$ satisfy $C_2 = 1 - qu + w$ and $V_2 = q(1-q)u^2$, so $\Q(u,w)$ is at most quadratic over $\Q(C_2,V_2)$ and $\trdeg_{\Q}\Q(C_2,V_2) = \trdeg_{\Q}\Q(u,w) = \dim_{\Q}\spn_{\Q}\{\ln 2, \ln q, \ln(1-q)\} - 1$ by Lemma~\ref{lem:collapse}. Since $a, b-a, b$ are pairwise coprime, their odd parts have disjoint prime supports, so $\dim_{\Q}\spn_{\Q}\{\ln 2, \ln q, \ln(1-q)\} < 3$ with $q \ne \frac12$ holds iff two of $\{a, b-a, b\}$ are powers of~$2$, yielding the two exceptional families (with $V_2 \in \Q$ on the first and $(2^k-1)V_2 = (C_2 + k - 1)^2$ on the second).
+\end{proof}
+
+\medskip
+\noindent\emph{Source.} The Lean~4 formalization (\texttt{SchanuelPIT.lean}, zero \texttt{sorry}s, standard axioms only) and standalone reference implementations are available at \url{https://github.com/chiefautism/fpexp}. This work was developed in collaboration with Gemini~4 Carbon.
+
+{\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0pt}
+\setlength{\parskip}{2pt}
+
+\bibitem{Bak66}
+A.~Baker, \emph{Linear forms in the logarithms of algebraic numbers}, Mathematika \textbf{13} (1966), 204--216.
+
+\bibitem{BNSW22}
+N.~Balaji, K.~Nosan, M.~Shirmohammadi, and J.~Worrell, \emph{Identity testing for radical expressions}, Proc.\ 37th ACM/IEEE LICS (2022), 1--13.
+
+\bibitem{Ber05}
+D.~J. Bernstein, \emph{Factoring into coprimes in essentially linear time}, J.\ Algorithms \textbf{54} (2005), 1--30.
+
+\bibitem{Ge93}
+G.~Ge, \emph{Testing equalities of multiplicative representations in polynomial time}, Proc.\ 34th IEEE FOCS (1993), 422--426.
+
+\bibitem{IM83}
+O.~H. Ibarra and S.~Moran, \emph{Probabilistic algorithms for deciding equivalence of straight-line programs}, J.\ ACM \textbf{30} (1983), 217--228.
+
+\bibitem{LW26}
+J.~Li and M.~Wu, \emph{Identity testing for circuits with exponentiation gates}, Proc.\ 17th ITCS (2026), arXiv:2506.04529.
+
+\bibitem{MW96}
+A.~Macintyre and A.~J. Wilkie, \emph{On the decidability of the real exponential field}, in \emph{Kreiseliana}, A.~K. Peters (1996), 441--467.
+
+\bibitem{OAI26}
+OpenAI, \emph{Schanuel's conjecture} (Family~382, \texttt{openai/math} commit \texttt{0a7d702ba75d}), December 12, 2026.
+
+\bibitem{PPV10}
+Y.~Polyanskiy, H.~V. Poor, and S.~Verd\'u, \emph{Channel coding rate in the finite blocklength regime}, IEEE Trans.\ Inform.\ Theory \textbf{56} (2010), 2307--2359.
+
+\bibitem{Ric97}
+D.~Richardson, \emph{How to recognize zero}, J.\ Symbolic Comput.\ \textbf{24} (1997), 627--645.
+
+\end{thebibliography}
+}
+
+\end{document}
