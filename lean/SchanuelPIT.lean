@@ -758,6 +758,138 @@ theorem varentropy_binary_dichotomy
     have hq2 : ((M j 0 : ℚ) : ℂ) ∈ K := K.algebraMap_mem (M j 0)
     exact pow_mem (sub_mem hq1 hq2) 2
 
+/-! ## 6. Direct Bridge to `OAI.NumberTheory.Transcendence.schanuel` & `L`-Layer Exp-Tower PIT -/
+
+/-- Exact signature of `OAI.NumberTheory.Transcendence.schanuel` in `openai/math`
+    (`lean/OAI/NumberTheory/Transcendence/Schanuel.lean`, commit `0a7d702ba75d`). -/
+abbrev OAISchanuelType : Prop :=
+  ∀ (n : ℕ) (z : Fin n → ℂ), LinearIndependent ℚ z →
+    (n : Cardinal) ≤ Algebra.trdeg ℚ (IntermediateField.adjoin ℚ
+      (Set.range z ∪ Set.range (Complex.exp ∘ z)))
+
+/-- Kernel definitional equality (`rfl`) between `openai/math`'s `OAI.NumberTheory.Transcendence.schanuel`
+    and `SchanuelPIT.SchanuelHypothesis` (zero adapter glue). -/
+theorem oai_schanuel_signature_rfl : OAISchanuelType = SchanuelHypothesis := rfl
+
+/-- Special case of `schanuel_master_collapse` directly over `ℚ`. -/
+theorem schanuel_collapse_rat
+    (hS : OAISchanuelType)
+    {n : ℕ} (z g : Fin n → ℂ)
+    (hz_lin : LinearIndependent ℚ z)
+    (hz_mem : ∀ i, z i ∈ IntermediateField.adjoin ℚ (Set.range g))
+    (hexp_mem : ∀ i, Complex.exp (z i) ∈ IntermediateField.adjoin ℚ (Set.range g)) :
+    AlgebraicIndependent ℚ g := by
+  let Fz := IntermediateField.adjoin ℚ (Set.range z ∪ Set.range (Complex.exp ∘ z))
+  let Eg := IntermediateField.adjoin ℚ (Set.range g)
+  have hFz_sub : (Fz : Set ℂ) ⊆ (Eg : Set ℂ) := by
+    change Fz ≤ Eg
+    rw [IntermediateField.adjoin_le_iff]
+    rintro x (⟨i, rfl⟩ | ⟨i, rfl⟩)
+    · exact hz_mem i
+    · exact hexp_mem i
+  let incl : Fz →ₐ[ℚ] Eg :=
+    { toFun := fun x => ⟨x.1, hFz_sub x.2⟩
+      map_one' := rfl
+      map_mul' := fun _ _ => rfl
+      map_zero' := rfl
+      map_add' := fun _ _ => rfl
+      commutes' := fun _ => rfl }
+  have h_inj : Function.Injective incl := fun _ _ h =>
+    Subtype.ext (congrArg (Subtype.val : Eg → ℂ) h)
+  have h_trdeg : (n : Cardinal) ≤ Algebra.trdeg ℚ Eg :=
+    (hS n z hz_lin).trans (trdeg_le_of_injective incl h_inj)
+  rw [← trdeg_algebra_adjoin_eq ℚ (Set.range g)] at h_trdeg
+  exact algebraicIndependent_of_le_trdeg_algebra_adjoin ℚ g h_trdeg
+
+/-- Iterated exponential constants `E_0 = 1`, `E_{k+1} = exp(E_k)` (`1, e, e^e, e^{e^e}, ...`). -/
+noncomputable def expIter : ℕ → ℂ
+  | 0 => 1
+  | k + 1 => Complex.exp (expIter k)
+
+/-- The `L`-layer nested exponential tower `(e, e^e, ..., exp^[L](1))`. -/
+noncomputable def expTower (L : ℕ) : Fin L → ℂ :=
+  fun i => expIter (i.val + 1)
+
+/-- End-to-end test wired to `OAISchanuelType`: for every depth `L : ℕ`, the entire `L`-layer
+    nested exponential tower `(e, e^e, e^{e^e}, ..., exp^[L](1))` is jointly algebraically
+    independent over `ℚ`. -/
+theorem iterated_exp_tower_algebraicIndependent
+    (oai_schanuel : OAISchanuelType) (L : ℕ) :
+    AlgebraicIndependent ℚ (expTower L) := by
+  induction L with
+  | zero =>
+    rw [algebraicIndependent_iff]
+    intro p hp
+    have hp_const : p = MvPolynomial.C (MvPolynomial.constantCoeff p) := by
+      ext m
+      rw [Subsingleton.elim m 0, MvPolynomial.coeff_C]
+      simp [MvPolynomial.constantCoeff]
+    rw [hp_const, MvPolynomial.aeval_C] at hp
+    have hc : MvPolynomial.constantCoeff p = 0 :=
+      (RingHom.injective (algebraMap ℚ ℂ)) (by simpa using hp)
+    rw [hp_const, hc, map_zero]
+  | succ L ih =>
+    let z : Fin (L + 1) → ℂ := @Fin.cons L (fun _ => ℂ) (1 : ℂ) (expTower L)
+    have hz_lin : LinearIndependent ℚ z := by
+      rw [Fintype.linearIndependent_iff]
+      intro w hw
+      let P : MvPolynomial (Fin L) ℚ :=
+        MvPolynomial.C (w 0) + ∑ i : Fin L, MvPolynomial.C (w i.succ) * MvPolynomial.X i
+      have hP_eval : MvPolynomial.aeval (expTower L) P = 0 := by
+        simp only [P, map_add, map_sum, map_mul, MvPolynomial.aeval_C, MvPolynomial.aeval_X]
+        have h_sum := hw
+        rw [Fin.sum_univ_succ] at h_sum
+        simpa [z, Fin.cons_zero, Fin.cons_succ, Rat.smul_def] using h_sum
+      have hP_zero : P = 0 := (algebraicIndependent_iff.mp ih) P hP_eval
+      have hw0 : w 0 = 0 := by
+        have h0 := congrArg MvPolynomial.constantCoeff hP_zero
+        simpa [P, map_add, map_sum, map_mul] using h0
+      intro idx
+      refine Fin.cases hw0 (fun j => ?_) idx
+      have hj := congrArg
+        (MvPolynomial.eval (fun i : Fin L => if i = j then (1 : ℚ) else 0)) hP_zero
+      simpa [P, hw0, map_add, map_sum, map_mul] using hj
+    apply schanuel_collapse_rat oai_schanuel z (expTower (L + 1)) hz_lin
+    · intro idx
+      refine Fin.cases ?_ (fun i => ?_) idx
+      · simp [z]
+      · apply IntermediateField.subset_adjoin
+        refine ⟨i.castSucc, ?_⟩
+        simp [z, expTower]
+    · intro idx
+      refine Fin.cases ?_ (fun i => ?_) idx
+      · apply IntermediateField.subset_adjoin
+        refine ⟨0, ?_⟩
+        simp [z, expTower, expIter]
+      · apply IntermediateField.subset_adjoin
+        refine ⟨i.succ, ?_⟩
+        simp [z, expTower, expIter]
+
+/-- End-to-end PIT zero-testing theorem for arbitrary `L`-layer nested exponential towers
+    wired directly to `OAI.NumberTheory.Transcendence.schanuel`. -/
+theorem iterated_exp_tower_pit_zero_iff
+    (oai_schanuel : OAISchanuelType) (L : ℕ) (P : MvPolynomial (Fin L) ℚ) :
+    MvPolynomial.aeval (expTower L) P = 0 ↔ P = 0 := by
+  have h_ind := iterated_exp_tower_algebraicIndependent oai_schanuel L
+  rw [algebraicIndependent_iff] at h_ind
+  exact ⟨h_ind P, fun h => by simp [h]⟩
+
+/-- Concrete 3-layer nested exponential zero-test wired to `OAI.NumberTheory.Transcendence.schanuel`:
+    proving `e + e^e * e^(e^e) - 7 ≠ 0` reduces directly to evaluating `X_0 + X_1 * X_2 - 7` at `0`. -/
+theorem three_layer_exp_poly_ne_zero (oai_schanuel : OAISchanuelType) :
+    Complex.exp 1 + Complex.exp (Complex.exp 1) *
+      Complex.exp (Complex.exp (Complex.exp 1)) - 7 ≠ 0 := by
+  let P : MvPolynomial (Fin 3) ℚ :=
+    MvPolynomial.X 0 + MvPolynomial.X 1 * MvPolynomial.X 2 - MvPolynomial.C 7
+  have h_aeval : MvPolynomial.aeval (expTower 3) P =
+      Complex.exp 1 + Complex.exp (Complex.exp 1) *
+        Complex.exp (Complex.exp (Complex.exp 1)) - 7 := by
+    simp [P, expTower, expIter]
+  rw [← h_aeval, ne_eq, iterated_exp_tower_pit_zero_iff oai_schanuel 3 P]
+  intro hP
+  have h_ev := congrArg (MvPolynomial.eval (fun _ : Fin 3 => (0 : ℚ))) hP
+  norm_num [P] at h_ev
+
 #print axioms schanuel_master_collapse
 #print axioms schanuel_pit_zero_iff
 #print axioms inductive_softmax_layer_lifting
@@ -765,5 +897,8 @@ theorem varentropy_binary_dichotomy
 #print axioms regularized_logistic_loss_algebraicIndependent
 #print axioms varentropy_natural_dichotomy
 #print axioms varentropy_binary_dichotomy
+#print axioms oai_schanuel_signature_rfl
+#print axioms iterated_exp_tower_pit_zero_iff
+#print axioms three_layer_exp_poly_ne_zero
 
 end SchanuelPIT
