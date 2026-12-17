@@ -468,6 +468,13 @@ class _Lowerer:
                 return Mul(a, b)
             if isinstance(node.op, ast.Div):
                 return Div(a, b)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 2:
+            if node.func.id == "eml":
+                ex = Exp(self.lower(node.args[0]))
+                lg = self._lower_log(node.args[1])
+                if isinstance(lg, Const) and lg.q == 0:
+                    return ex
+                return Sub(ex, lg)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1:
             fn, arg = node.func.id, node.args[0]
             if fn == "exp":
