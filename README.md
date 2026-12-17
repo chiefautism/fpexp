@@ -8,7 +8,8 @@ identity testing for expressions with `exp`, `log`, and multi-layer `softmax` vi
 
 ### algorithms (pure python, zero dependencies)
 
-- [`algorithms/exp_ring.py`](algorithms/exp_ring.py) — python port of `ExpRing.lean`: O(|AST|) fingerprinting and equivalence for nested `exp`/`log`/`sinh`/`cosh`/`tanh`/`sigmoid` via dual Cunningham prime chains + forward-mode AD mod $p$ for `log(A + B)` (`softplus`, `logsumexp`, `log-softmax`)
+- [`algorithms/exp_ring.py`](algorithms/exp_ring.py) — python port of `ExpRing.lean`: O(|AST|) fingerprinting and equivalence for nested `exp`/`log`/`sinh`/`cosh`/`tanh`/`sigmoid`/`silu`/`softplus`, exact float literals, `sin`/`cos`/`tan` (via native $\sqrt{-1} \in \mathbb{F}_{p_k}$ since every chain prime satisfies $p_k \equiv 1 \pmod 4$), `sqrt`/`rsqrt`/half-integer powers (Tonelli–Shanks mod $p$), and forward-mode AD mod $p$ for `log(A + B)`
+- [`algorithms/fx_verifier.py`](algorithms/fx_verifier.py) — zero-dependency symbolic tensor tracer (`verify_callable`) and PyTorch FX frontend (`verify_fx`) for verifying RMSNorm, LayerNorm, RoPE, SwiGLU, Online Softmax, and DPO kernels directly from Python / `torch.nn.Module` functions
 - [`algorithms/zero_test.py`](algorithms/zero_test.py) — factorization-free coprime log basis (Bernstein `ppio`), deterministic $\mathsf{P}$ zero-test for log polynomials, and $\mathsf{coRP}$ zero-test for mixed log-exp circuits (Theorem 2)
 - [`algorithms/softmax_verifier.py`](algorithms/softmax_verifier.py) — $\mathsf{BPP}$ equivalence verifier for $L$-layer causal/full Softmax attention stacks on exact rational / FP32 weights and input $X$ (Theorem 4)
 - [`algorithms/shannon_dispersion.py`](algorithms/shannon_dispersion.py) — exact algebraicity and equality tests for natural/binary varentropy and $\mathrm{BSC}(q)$ capacity–dispersion transcendence degree (Theorem 5.2)
@@ -16,6 +17,7 @@ identity testing for expressions with `exp`, `log`, and multi-layer `softmax` vi
 ```bash
 python3 algorithms/zero_test.py
 python3 algorithms/exp_ring.py
+python3 algorithms/fx_verifier.py
 python3 algorithms/softmax_verifier.py
 python3 algorithms/shannon_dispersion.py
 ```

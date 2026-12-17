@@ -3,7 +3,8 @@
 Python port of `lean/ExpRing.lean` with forward-mode AD over Cunningham prime chains.
 
 Supports O(|AST|) fingerprinting, deduplication, and equivalence checking for symbolic
-expressions with +, -, *, /, integer **, exp, log, sinh, cosh, tanh, and sigmoid.
+expressions with +, -, *, /, integer and half-integer **, float/rational literals,
+exp, log, sinh, cosh, tanh, sigmoid, silu, softplus, sin, cos, tan, sqrt, and rsqrt.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 import hashlib
+import math
 import random
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -26,8 +28,13 @@ class DiscreteLogBoundaryError(ValueError):
     """Raised when non-linear log(A + B) cannot be resolved without polynomial factoring."""
 
 
+class DomainSampleError(ValueError):
+    """Raised when a random sample point hits a zero denominator or quadratic non-residue."""
+
+
 # Precomputed 5-level Cunningham prime chains p_0 | (p_1 - 1) | ... | (p_4 - 1)
 # matching `ExpRing.primeChains` in `lean/ExpRing.lean`.
+# Every prime in both chains satisfies p ≡ 1 (mod 4), so I_k = sqrt(-1) exists natively in F_{p_k}.
 PRIME_CHAINS: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...] = (
     (
         (288230376151712789, 5764607523034255781, 1452681095804632456813, 209186077795867073781073, 15898141912485897607361549),
@@ -39,10 +46,49 @@ PRIME_CHAINS: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...] = (
     ),
 )
 
+# Precomputed I_k = sqrt(-1) mod p_k and order-p_{k-1} trig generators g_k^{I_{k-1}} mod p_k.
+CHAIN_IMAGS: Tuple[Tuple[int, ...], ...] = (
+    (122044226142604292, 1851496362164626728, 86971625189646973421, 19586422741183255259162, 4266408551098502400706352),
+    (134366593658927594, 1339977224115053699, 125736949036408285282, 2664893159205170533730, 609779592944445326300102),
+)
 
-def _var_residue(kind: int, tag: int, chain_idx: int, level: int, p: int) -> int:
-    h1 = (tag + 1) * 6364136223846793005 + (kind + 1) * 1442695040888963407
-    h2 = h1 + (chain_idx + 3) * 2685821657736338717 + (level + 7) * 982451653
+TRIG_GENS: Tuple[Tuple[int, ...], ...] = tuple(
+    (0,) + tuple(pow(gens[k], imags[k - 1], primes[k]) for k in range(1, len(primes)))
+    for (primes, gens), imags in zip(PRIME_CHAINS, CHAIN_IMAGS)
+)
+
+
+def _tonelli_shanks(n: int, p: int) -> Optional[int]:
+    """Return canonical square root min(r, p - r) of n mod p, or None if non-residue."""
+    n %= p
+    if n == 0:
+        return 0
+    if pow(n, (p - 1) // 2, p) != 1:
+        return None
+    if p % 4 == 3:
+        r = pow(n, (p + 1) // 4, p)
+        return min(r, p - r)
+    q, s = p - 1, 0
+    while q % 2 == 0:
+        q //= 2
+        s += 1
+    z = 2
+    while pow(z, (p - 1) // 2, p) != p - 1:
+        z += 1
+    m, c, t, r = s, pow(z, q, p), pow(n, q, p), pow(n, (q + 1) // 2, p)
+    while t != 1:
+        i, tmp = 1, (t * t) % p
+        while tmp != 1:
+            tmp = (tmp * tmp) % p
+            i += 1
+        b = pow(c, 1 << (m - i - 1), p)
+        m, c, t, r = i, (b * b) % p, (t * b * b) % p, (r * b) % p
+    return min(r, p - r)
+
+
+def _var_residue(kind: int, tag: int, chain_idx: int, level: int, p: int, salt: int = 0) -> int:
+    h1 = (tag + 1) * (6364136223846793005 + salt * 2862933555777941757) + (kind + 1) * 1442695040888963407
+    h2 = h1 + (chain_idx + 3) * 2685821657736338717 + (level + 7) * 982451653 + salt * 11400714819323198485
     return (h2 % (p - 5)) + 3
 
 
@@ -108,8 +154,20 @@ class PowNat:
 class Exp:
     a: SymIR
 
+@dataclass(frozen=True)
+class Sin:
+    a: SymIR
 
-SymIR = Union[Const, Var, LogAtom, LogExpr, Neg, Inv, Add, Sub, Mul, Div, PowNat, Exp]
+@dataclass(frozen=True)
+class Cos:
+    a: SymIR
+
+@dataclass(frozen=True)
+class Sqrt:
+    a: SymIR
+
+
+SymIR = Union[Const, Var, LogAtom, LogExpr, Neg, Inv, Add, Sub, Mul, Div, PowNat, Exp, Sin, Cos, Sqrt]
 
 
 def ir_depth(ir: SymIR) -> int:
@@ -117,11 +175,11 @@ def ir_depth(ir: SymIR) -> int:
         return 0
     if isinstance(ir, LogExpr):
         return ir_depth(ir.arg)
-    if isinstance(ir, (Neg, Inv, PowNat)):
+    if isinstance(ir, (Neg, Inv, PowNat, Sqrt)):
         return ir_depth(ir.a)
     if isinstance(ir, (Add, Sub, Mul, Div)):
         return max(ir_depth(ir.a), ir_depth(ir.b))
-    if isinstance(ir, Exp):
+    if isinstance(ir, (Exp, Sin, Cos)):
         return ir_depth(ir.a) + 1
     raise TypeError(ir)
 
@@ -131,7 +189,7 @@ def ir_has_log(ir: SymIR) -> bool:
         return False
     if isinstance(ir, (LogAtom, LogExpr)):
         return True
-    if isinstance(ir, (Neg, Inv, PowNat, Exp)):
+    if isinstance(ir, (Neg, Inv, PowNat, Exp, Sin, Cos, Sqrt)):
         return ir_has_log(ir.a)
     if isinstance(ir, (Add, Sub, Mul, Div)):
         return ir_has_log(ir.a) or ir_has_log(ir.b)
@@ -236,6 +294,12 @@ def normalize_ir_logs(atoms: Sequence[int], ir: SymIR) -> SymIR:
         return Inv(normalize_ir_logs(atoms, ir.a))
     if isinstance(ir, PowNat):
         return PowNat(normalize_ir_logs(atoms, ir.a), ir.k)
+    if isinstance(ir, Sin):
+        return Sin(normalize_ir_logs(atoms, ir.a))
+    if isinstance(ir, Cos):
+        return Cos(normalize_ir_logs(atoms, ir.a))
+    if isinstance(ir, Sqrt):
+        return Sqrt(normalize_ir_logs(atoms, ir.a))
     if isinstance(ir, LogExpr):
         return LogExpr(normalize_ir_logs(atoms, ir.arg))
     if isinstance(ir, Exp):
@@ -306,14 +370,28 @@ def unimodular_row_basis(m_mat: Sequence[Sequence[int]], num_cols: int) -> Tuple
 
 
 def _extract_qrat(node: ast.AST) -> Optional[Fraction]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, int):
-        return Fraction(node.value)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return None
+        if isinstance(node.value, int):
+            return Fraction(node.value)
+        if isinstance(node.value, float):
+            if not math.isfinite(node.value):
+                raise ValueError(f"Non-finite float literal: {node.value}")
+            return Fraction(str(node.value))
     if isinstance(node, ast.UnaryOp) and (v := _extract_qrat(node.operand)) is not None:
         return -v if isinstance(node.op, ast.USub) else (v if isinstance(node.op, ast.UAdd) else None)
     if isinstance(node, ast.BinOp):
-        if isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, int):
+        if isinstance(node.op, ast.Pow):
+            exp_q = _extract_qrat(node.right)
             base = _extract_qrat(node.left)
-            return base ** node.right.value if (base is not None and 0 <= node.right.value <= 256) else None
+            if base is not None and exp_q is not None and exp_q.denominator == 1:
+                k = exp_q.numerator
+                if 0 <= k <= 256:
+                    return base ** k
+                if -256 <= k < 0 and base != 0:
+                    return base ** k
+            return None
         a, b = _extract_qrat(node.left), _extract_qrat(node.right)
         if a is None or b is None:
             return None
@@ -328,12 +406,34 @@ def _extract_qrat(node: ast.AST) -> Optional[Fraction]:
     return None
 
 
+def _exact_rat_sqrt(q: Fraction) -> Optional[Fraction]:
+    if q < 0:
+        return None
+    sn = math.isqrt(q.numerator)
+    sd = math.isqrt(q.denominator)
+    if sn * sn == q.numerator and sd * sd == q.denominator:
+        return Fraction(sn, sd)
+    return None
+
+
 class _Lowerer:
     def __init__(self) -> None:
         self.vars: List[str] = []
         self.log_rats: List[Fraction] = []
         self._vmap: Dict[str, int] = {}
         self._rmap: Dict[Fraction, int] = {}
+
+    def _lower_sqrt(self, inner: SymIR) -> SymIR:
+        if isinstance(inner, Const):
+            if (sq := _exact_rat_sqrt(inner.q)) is not None:
+                return Const(sq)
+        if isinstance(inner, Mul) and isinstance(inner.a, Const):
+            if (sq := _exact_rat_sqrt(inner.a.q)) is not None:
+                return Mul(Const(sq), Sqrt(inner.b))
+        if isinstance(inner, Mul) and isinstance(inner.b, Const):
+            if (sq := _exact_rat_sqrt(inner.b.q)) is not None:
+                return Mul(Const(sq), Sqrt(inner.a))
+        return Sqrt(inner)
 
     def lower(self, node: ast.AST) -> SymIR:
         if (q := _extract_qrat(node)) is not None:
@@ -346,10 +446,19 @@ class _Lowerer:
         if isinstance(node, ast.UnaryOp):
             return Neg(self.lower(node.operand)) if isinstance(node.op, ast.USub) else self.lower(node.operand)
         if isinstance(node, ast.BinOp):
-            if isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, int):
-                k = node.right.value
-                b = self.lower(node.left)
-                return PowNat(b, k) if k >= 0 else Inv(PowNat(b, -k))
+            if isinstance(node.op, ast.Pow):
+                exp_q = _extract_qrat(node.right)
+                if exp_q is not None and exp_q.denominator == 1:
+                    k = exp_q.numerator
+                    b = self.lower(node.left)
+                    return PowNat(b, k) if k >= 0 else Inv(PowNat(b, -k))
+                if exp_q is not None and exp_q.denominator == 2:
+                    k = exp_q.numerator
+                    b = self.lower(node.left)
+                    sq = self._lower_sqrt(b)
+                    ak = abs(k)
+                    base_pow: SymIR = sq if ak == 1 else Mul(PowNat(b, ak // 2), sq)
+                    return base_pow if k >= 0 else Inv(base_pow)
             a, b = self.lower(node.left), self.lower(node.right)
             if isinstance(node.op, ast.Add):
                 return Add(a, b)
@@ -374,6 +483,22 @@ class _Lowerer:
                 return Div(Sub(ep, Inv(ep)), Add(ep, Inv(ep)))
             if fn == "sigmoid":
                 return Inv(Add(Const(Fraction(1)), Inv(Exp(self.lower(arg)))))
+            if fn == "silu":
+                u = self.lower(arg)
+                return Mul(u, Inv(Add(Const(Fraction(1)), Inv(Exp(u)))))
+            if fn == "softplus":
+                return LogExpr(Add(Const(Fraction(1)), Exp(self.lower(arg))))
+            if fn == "sin":
+                return Sin(self.lower(arg))
+            if fn == "cos":
+                return Cos(self.lower(arg))
+            if fn == "tan":
+                u = self.lower(arg)
+                return Div(Sin(u), Cos(u))
+            if fn == "sqrt":
+                return self._lower_sqrt(self.lower(arg))
+            if fn == "rsqrt":
+                return Inv(self._lower_sqrt(self.lower(arg)))
             if fn in ("log", "ln"):
                 return self._lower_log(arg)
         raise ValueError(f"Unsupported AST: {ast.dump(node)}")
@@ -416,6 +541,12 @@ def _bind_logs(matrix: Sequence[Sequence[int]], ir: SymIR) -> SymIR:
         return PowNat(_bind_logs(matrix, ir.a), ir.k)
     if isinstance(ir, Exp):
         return Exp(_bind_logs(matrix, ir.a))
+    if isinstance(ir, Sin):
+        return Sin(_bind_logs(matrix, ir.a))
+    if isinstance(ir, Cos):
+        return Cos(_bind_logs(matrix, ir.a))
+    if isinstance(ir, Sqrt):
+        return Sqrt(_bind_logs(matrix, ir.a))
     if isinstance(ir, LogExpr):
         return LogExpr(_bind_logs(matrix, ir.arg))
     if isinstance(ir, Add):
@@ -429,37 +560,72 @@ def _bind_logs(matrix: Sequence[Sequence[int]], ir: SymIR) -> SymIR:
     return ir
 
 
-def eval_mod(chain_idx: int, level: int, ir: SymIR, var_tags: Optional[Sequence[int]] = None) -> int:
+def _inv_mod(v: int, p: int) -> int:
+    if v % p == 0:
+        raise DomainSampleError("division by zero mod p")
+    return pow(v, p - 2, p)
+
+
+def _sin_cos_mod(chain_idx: int, level: int, arg: SymIR, var_tags: Optional[Sequence[int]], salt: int) -> Tuple[int, int]:
+    p = PRIME_CHAINS[chain_idx][0][level]
+    tg = TRIG_GENS[chain_idx][level]
+    I_k = CHAIN_IMAGS[chain_idx][level]
+    u = eval_mod(chain_idx, level - 1, arg, var_tags, salt)
+    c = pow(tg, u, p)
+    cinv = pow(c, p - 2, p)
+    inv2 = (p + 1) // 2
+    cos_v = ((c + cinv) * inv2) % p
+    sin_v = (((c - cinv) * inv2) % p) * (p - I_k) % p
+    return sin_v, cos_v
+
+
+def eval_mod(
+    chain_idx: int,
+    level: int,
+    ir: SymIR,
+    var_tags: Optional[Sequence[int]] = None,
+    salt: int = 0,
+) -> int:
     primes, gens = PRIME_CHAINS[chain_idx]
     p = primes[level]
     if isinstance(ir, Const):
         return _qrat_mod(ir.q, p)
     if isinstance(ir, Var):
         tag = var_tags[ir.idx] if var_tags is not None else ir.idx
-        return _var_residue(1, tag, chain_idx, level, p)
+        return _var_residue(1, tag, chain_idx, level, p, salt)
     if isinstance(ir, LogAtom):
-        return _var_residue(2, ir.idx, chain_idx, level, p)
+        return _var_residue(2, ir.idx, chain_idx, level, p, salt)
     if isinstance(ir, LogExpr):
         if isinstance(ir.arg, Var):
             tag = var_tags[ir.arg.idx] if var_tags is not None else ir.arg.idx
-            return _var_residue(3, tag, chain_idx, level, p)
+            return _var_residue(3, tag, chain_idx, level, p, salt)
         raise DiscreteLogBoundaryError("log(A + B) hits F_p discrete-log barrier")
     if isinstance(ir, Neg):
-        return (-eval_mod(chain_idx, level, ir.a, var_tags)) % p
+        return (-eval_mod(chain_idx, level, ir.a, var_tags, salt)) % p
     if isinstance(ir, Inv):
-        return pow(eval_mod(chain_idx, level, ir.a, var_tags), p - 2, p)
+        return _inv_mod(eval_mod(chain_idx, level, ir.a, var_tags, salt), p)
     if isinstance(ir, Add):
-        return (eval_mod(chain_idx, level, ir.a, var_tags) + eval_mod(chain_idx, level, ir.b, var_tags)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags, salt) + eval_mod(chain_idx, level, ir.b, var_tags, salt)) % p
     if isinstance(ir, Sub):
-        return (eval_mod(chain_idx, level, ir.a, var_tags) - eval_mod(chain_idx, level, ir.b, var_tags)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags, salt) - eval_mod(chain_idx, level, ir.b, var_tags, salt)) % p
     if isinstance(ir, Mul):
-        return (eval_mod(chain_idx, level, ir.a, var_tags) * eval_mod(chain_idx, level, ir.b, var_tags)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags, salt) * eval_mod(chain_idx, level, ir.b, var_tags, salt)) % p
     if isinstance(ir, Div):
-        return (eval_mod(chain_idx, level, ir.a, var_tags) * pow(eval_mod(chain_idx, level, ir.b, var_tags), p - 2, p)) % p
+        return (eval_mod(chain_idx, level, ir.a, var_tags, salt) * _inv_mod(eval_mod(chain_idx, level, ir.b, var_tags, salt), p)) % p
     if isinstance(ir, PowNat):
-        return pow(eval_mod(chain_idx, level, ir.a, var_tags), ir.k, p)
+        return pow(eval_mod(chain_idx, level, ir.a, var_tags, salt), ir.k, p)
     if isinstance(ir, Exp):
-        return pow(gens[level], eval_mod(chain_idx, level - 1, ir.a, var_tags), p)
+        return pow(gens[level], eval_mod(chain_idx, level - 1, ir.a, var_tags, salt), p)
+    if isinstance(ir, Sin):
+        return _sin_cos_mod(chain_idx, level, ir.a, var_tags, salt)[0]
+    if isinstance(ir, Cos):
+        return _sin_cos_mod(chain_idx, level, ir.a, var_tags, salt)[1]
+    if isinstance(ir, Sqrt):
+        va = eval_mod(chain_idx, level, ir.a, var_tags, salt)
+        r = _tonelli_shanks(va, p)
+        if r is None:
+            raise DomainSampleError("quadratic non-residue under sqrt mod p")
+        return r
     raise TypeError(ir)
 
 
@@ -469,6 +635,7 @@ def eval_dual(
     ir: SymIR,
     diff_var: int,
     var_tags: Optional[Sequence[int]] = None,
+    salt: int = 0,
 ) -> Tuple[Optional[int], int]:
     """Forward-mode AD mod p_level: d/dx log(A + B) = (A' + B') / (A + B) without discrete log."""
     primes, gens = PRIME_CHAINS[chain_idx]
@@ -477,37 +644,37 @@ def eval_dual(
         return (_qrat_mod(ir.q, p), 0)
     if isinstance(ir, Var):
         tag = var_tags[ir.idx] if var_tags is not None else ir.idx
-        return (_var_residue(1, tag, chain_idx, level, p), int(ir.idx == diff_var))
+        return (_var_residue(1, tag, chain_idx, level, p, salt), int(ir.idx == diff_var))
     if isinstance(ir, LogAtom):
-        return (_var_residue(2, ir.idx, chain_idx, level, p), 0)
+        return (_var_residue(2, ir.idx, chain_idx, level, p, salt), 0)
     if isinstance(ir, LogExpr):
-        va, da = eval_dual(chain_idx, level, ir.arg, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.arg, diff_var, var_tags, salt)
         if va is None:
             raise DiscreteLogBoundaryError("nested log(A + log(B + C))")
         if isinstance(ir.arg, Var):
             tag = var_tags[ir.arg.idx] if var_tags is not None else ir.arg.idx
-            v_log = _var_residue(3, tag, chain_idx, level, p)
+            v_log = _var_residue(3, tag, chain_idx, level, p, salt)
         else:
             v_log = None
-        return (v_log, (da * pow(va, p - 2, p)) % p)
+        return (v_log, (da * _inv_mod(va, p)) % p)
     if isinstance(ir, Neg):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
         return (None if va is None else (-va) % p, (-da) % p)
     if isinstance(ir, Inv):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
         if va is None:
             raise DiscreteLogBoundaryError("inverse of log(A + B)")
-        inv = pow(va, p - 2, p)
+        inv = _inv_mod(va, p)
         return (inv, (-da * inv % p) * inv % p)
     if isinstance(ir, (Add, Sub)):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
-        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
+        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags, salt)
         if isinstance(ir, Add):
             return (None if (va is None or vb is None) else (va + vb) % p, (da + db) % p)
         return (None if (va is None or vb is None) else (va - vb) % p, (da - db) % p)
     if isinstance(ir, Mul):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
-        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
+        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags, salt)
         if va is not None and vb is not None:
             return ((va * vb) % p, (da * vb + va * db) % p)
         if va is not None and da == 0:
@@ -516,18 +683,18 @@ def eval_dual(
             return (None, (da * vb) % p)
         raise DiscreteLogBoundaryError("non-linear product with log(A + B)")
     if isinstance(ir, Div):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
-        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
+        vb, db = eval_dual(chain_idx, level, ir.b, diff_var, var_tags, salt)
         if vb is None:
             raise DiscreteLogBoundaryError("division by log(A + B)")
-        inv_b = pow(vb, p - 2, p)
+        inv_b = _inv_mod(vb, p)
         if va is not None:
             return ((va * inv_b) % p, ((da * vb - va * db) * inv_b % p) * inv_b % p)
         if db == 0:
             return (None, (da * inv_b) % p)
         raise DiscreteLogBoundaryError("division of log(A + B) by variable term")
     if isinstance(ir, PowNat):
-        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
         if ir.k == 0:
             return (1, 0)
         if ir.k == 1:
@@ -536,10 +703,41 @@ def eval_dual(
             raise DiscreteLogBoundaryError("power of log(A + B)")
         return (pow(va, ir.k, p), (ir.k * pow(va, ir.k - 1, p) * da) % p)
     if isinstance(ir, Exp):
-        ep = pow(gens[level], eval_mod(chain_idx, level - 1, ir.a, var_tags), p)
-        _, du = eval_dual(chain_idx, level, ir.a, diff_var, var_tags)
+        ep = pow(gens[level], eval_mod(chain_idx, level - 1, ir.a, var_tags, salt), p)
+        _, du = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
         return (ep, (ep * du) % p)
+    if isinstance(ir, Sin):
+        sin_v, cos_v = _sin_cos_mod(chain_idx, level, ir.a, var_tags, salt)
+        _, du = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
+        return (sin_v, (cos_v * du) % p)
+    if isinstance(ir, Cos):
+        sin_v, cos_v = _sin_cos_mod(chain_idx, level, ir.a, var_tags, salt)
+        _, du = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
+        return (cos_v, (-sin_v * du) % p)
+    if isinstance(ir, Sqrt):
+        va, da = eval_dual(chain_idx, level, ir.a, diff_var, var_tags, salt)
+        if va is None:
+            raise DiscreteLogBoundaryError("sqrt of log(A + B)")
+        r = _tonelli_shanks(va, p)
+        if r is None or r == 0:
+            raise DomainSampleError("non-residue or zero under sqrt derivative mod p")
+        return (r, (da * _inv_mod((2 * r) % p, p)) % p)
     raise TypeError(ir)
+
+
+def _dec_sin_cos(x: Decimal) -> Tuple[Decimal, Decimal]:
+    """High-precision Decimal sin(x), cos(x) via Taylor series (stdlib only)."""
+    x2 = x * x
+    sin_term, sin_sum = x, x
+    cos_term, cos_sum = Decimal(1), Decimal(1)
+    for k in range(1, 60):
+        cos_term = -cos_term * x2 / Decimal((2 * k - 1) * (2 * k))
+        sin_term = -sin_term * x2 / Decimal((2 * k) * (2 * k + 1))
+        cos_sum += cos_term
+        sin_sum += sin_term
+        if abs(cos_term) < Decimal("1e-58") and abs(sin_term) < Decimal("1e-58"):
+            break
+    return sin_sum, cos_sum
 
 
 def _eval_decimal(ir: SymIR, env: Sequence[Decimal], atoms: Sequence[int]) -> Decimal:
@@ -570,6 +768,15 @@ def _eval_decimal(ir: SymIR, env: Sequence[Decimal], atoms: Sequence[int]) -> De
         return _eval_decimal(ir.a, env, atoms) ** ir.k
     if isinstance(ir, Exp):
         return _eval_decimal(ir.a, env, atoms).exp()
+    if isinstance(ir, Sin):
+        return _dec_sin_cos(_eval_decimal(ir.a, env, atoms))[0]
+    if isinstance(ir, Cos):
+        return _dec_sin_cos(_eval_decimal(ir.a, env, atoms))[1]
+    if isinstance(ir, Sqrt):
+        v = _eval_decimal(ir.a, env, atoms)
+        if v < 0:
+            raise ValueError("sqrt domain")
+        return v.sqrt()
     raise TypeError(ir)
 
 
@@ -626,17 +833,26 @@ def grad_fingerprint(expr: str, level: int = 4) -> Tuple[Tuple[int, ...], ...]:
 
 
 def equivalent(expr_a: str, expr_b: str) -> bool:
-    """Check algebraic equivalence of two exp/log expressions modulo Cunningham prime chains."""
+    """Check algebraic equivalence of two exp/log/trig/sqrt expressions modulo Cunningham prime chains."""
     syms, atoms, var_names, top = _compile([expr_a, expr_b])
     ir_a, ir_b = syms
-    try:
-        return all(eval_mod(ci, top, ir_a) == eval_mod(ci, top, ir_b) for ci in range(len(PRIME_CHAINS)))
-    except DiscreteLogBoundaryError:
-        for ci in range(len(PRIME_CHAINS)):
-            for vi in range(len(var_names)):
-                if eval_dual(ci, top, ir_a, vi)[1] != eval_dual(ci, top, ir_b, vi)[1]:
-                    return False
-        return _same_anchor(ir_a, ir_b, len(var_names), atoms)
+    for salt in range(64):
+        try:
+            return all(eval_mod(ci, top, ir_a, salt=salt) == eval_mod(ci, top, ir_b, salt=salt) for ci in range(len(PRIME_CHAINS)))
+        except DomainSampleError:
+            continue
+        except DiscreteLogBoundaryError:
+            for d_salt in range(64):
+                try:
+                    for ci in range(len(PRIME_CHAINS)):
+                        for vi in range(len(var_names)):
+                            if eval_dual(ci, top, ir_a, vi, salt=d_salt)[1] != eval_dual(ci, top, ir_b, vi, salt=d_salt)[1]:
+                                return False
+                    return _same_anchor(ir_a, ir_b, len(var_names), atoms)
+                except DomainSampleError:
+                    continue
+            raise DomainSampleError("could not find valid sample point for dual evaluation")
+    raise DomainSampleError("could not find valid sample point for modular evaluation")
 
 
 def deduplicate(expressions: Iterable[str], level: int = 4) -> List[str]:
