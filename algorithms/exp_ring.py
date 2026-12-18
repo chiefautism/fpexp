@@ -142,9 +142,19 @@ def _tonelli_shanks(n: int, p: int) -> Optional[int]:
 
 
 def _var_residue(kind: int, tag: int, chain_idx: int, level: int, p: int, salt: int = 0) -> int:
-    h1 = (tag + 1) * (6364136223846793005 + salt * 2862933555777941757) + (kind + 1) * 1442695040888963407
-    h2 = h1 + (chain_idx + 3) * 2685821657736338717 + (level + 7) * 982451653 + salt * 11400714819323198485
-    return (h2 % (p - 5)) + 3
+    # Non-linear SplitMix64 mixing so kind (Var vs LogAtom vs LogExpr), tag, and salt
+    # never share linear slopes (prevents x - y == log(x) - log(y) collisions).
+    z = (
+        ((tag + 1) * 0x9E3779B97F4A7C15)
+        ^ ((kind + 1) * 0xBF58476D1CE4E5B9)
+        ^ ((chain_idx + 3) * 0x94D049BB133111EB)
+        ^ ((level + 7) * 0xD6E8FEB86659FD93)
+        ^ (salt * 0xA0761D6478BD642F)
+    ) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    z = z ^ (z >> 31)
+    return (z % (p - 5)) + 3
 
 
 def _name_tag(name: str) -> int:

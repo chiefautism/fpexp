@@ -24,12 +24,18 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
     from .exp_ring import (
+        Add,
         Const,
         DiscreteLogBoundaryError,
+        Div,
         DomainSampleError,
         Exp,
+        Inv,
         LogExpr,
+        Mul,
+        Neg,
         PRIME_CHAINS,
+        PowNat,
         Sub,
         SymIR,
         Var,
@@ -44,12 +50,18 @@ try:
     )
 except ImportError:
     from exp_ring import (
+        Add,
         Const,
         DiscreteLogBoundaryError,
+        Div,
         DomainSampleError,
         Exp,
+        Inv,
         LogExpr,
+        Mul,
+        Neg,
         PRIME_CHAINS,
+        PowNat,
         Sub,
         SymIR,
         Var,
@@ -64,14 +76,37 @@ except ImportError:
     )
 
 
+def _ir_log(b: SymIR) -> SymIR:
+    """Exact algebraic log lowering on SymIR (unwraps Exp, Mul, Div, Inv, Const(1))."""
+    if isinstance(b, Const) and b.q == 1:
+        return Const(Fraction(0))
+    if isinstance(b, Exp):
+        return b.a
+    if isinstance(b, Inv):
+        return Neg(_ir_log(b.a))
+    if isinstance(b, PowNat):
+        if b.k == 0:
+            return Const(Fraction(0))
+        return _ir_log(b.a) if b.k == 1 else Mul(Const(Fraction(b.k)), _ir_log(b.a))
+    if isinstance(b, Mul):
+        la, lb = _ir_log(b.a), _ir_log(b.b)
+        if isinstance(la, Const) and la.q == 0:
+            return lb
+        if isinstance(lb, Const) and lb.q == 0:
+            return la
+        return Add(la, lb)
+    if isinstance(b, Div):
+        return Sub(_ir_log(b.a), _ir_log(b.b))
+    return LogExpr(b)
+
+
 def _eml_ir(a_ir: SymIR, b_ir: SymIR) -> SymIR:
     """Build normalized SymIR for eml(a, b) = exp(a) - log(b) in memory (no AST re-parse)."""
     ex = normalize_ir_logs((), Exp(a_ir))
-    if isinstance(b_ir, Const) and b_ir.q == 1:
+    lg = _ir_log(b_ir)
+    if isinstance(lg, Const) and lg.q == 0:
         return ex
-    if isinstance(b_ir, Exp):
-        return Sub(ex, b_ir.a)
-    return Sub(ex, LogExpr(b_ir))
+    return Sub(ex, lg)
 
 
 def _fast_mod_key(
@@ -104,10 +139,13 @@ def synthesize_eml(
     targets: Dict[str, str],
     max_nodes: int = 4,
     level: int = 7,
+    mitm: bool = True,
 ) -> Tuple[Dict[str, Tuple[int, str]], Dict[str, int], List[str]]:
     """
     Bottom-up DP enumeration of minimal EML trees by exact `eml` node count,
-    deduplicated in O(1) over dual 8-level Cunningham prime chains.
+    deduplicated in O(1) over dual 8-level Cunningham prime chains, followed by
+    O(N) Meet-in-the-Middle search up to size `2 * max_nodes + 1`:
+        eml(A, B) == T  <=>  B == exp(exp(A) - T)  (mod p_level)
     """
     var_names = sorted(v for v in leaves if v.isidentifier())
     vmap = {v: i for i, v in enumerate(var_names)}
@@ -120,18 +158,21 @@ def synthesize_eml(
         return Const(Fraction(s))
 
     by_size: List[List[Tuple[str, SymIR]]] = [[] for _ in range(max_nodes + 1)]
-    val_seen: Dict[object, str] = {}
+    val_seen: Dict[object, Tuple[int, str]] = {}
+    val_nodes: List[Tuple[int, str, SymIR, Tuple[int, ...]]] = []  # (size, expr, ir, vals_at_level_minus_2)
     grad_buckets: Dict[object, List[str]] = {}
     all_unique: List[str] = []
 
     target_val: Dict[object, List[str]] = {}
     target_grad: Dict[object, List[str]] = {}
+    target_val_lm1: Dict[str, Tuple[int, ...]] = {}
     found: Dict[str, Tuple[int, str]] = {}
 
     for tname, texpr in targets.items():
         try:
             fp = fingerprint(texpr, level=level)
             target_val.setdefault(fp, []).append(tname)
+            target_val_lm1[tname] = fingerprint(texpr, level=level - 1)
         except (DiscreteLogBoundaryError, DomainSampleError, ValueError):
             pass
         try:
@@ -145,6 +186,8 @@ def synthesize_eml(
         "unique": 0,
         "duplicates_pruned": 0,
         "skipped": 0,
+        "mitm_checked": 0,
+        "mitm_hits": 0,
     }
 
     def try_add(expr: str, ir: SymIR, size: int) -> None:
@@ -159,7 +202,15 @@ def synthesize_eml(
             if payload in val_seen:
                 stats["duplicates_pruned"] += 1
                 return
-            val_seen[payload] = expr
+            val_seen[payload] = (size, expr)
+            if mitm and level >= 2:
+                try:
+                    exp_a_ir = normalize_ir_logs((), Exp(ir))
+                    if ir_depth(exp_a_ir) <= level - 1:
+                        exp_a_lm1 = tuple(eval_mod(ci, level - 1, exp_a_ir, vtags) for ci in range(len(PRIME_CHAINS)))
+                        val_nodes.append((size, expr, ir, exp_a_lm1))
+                except (DiscreteLogBoundaryError, DomainSampleError, ValueError):
+                    pass
             for tname in target_val.get(payload, ()):
                 if tname not in found:
                     try:
@@ -198,6 +249,39 @@ def synthesize_eml(
             for a_str, a_ir in by_size[left_sz]:
                 for b_str, b_ir in by_size[right_sz]:
                     try_add(f"eml({a_str}, {b_str})", _eml_ir(a_ir, b_ir), size)
+
+    # Meet-in-the-Middle pass: for every remaining target T and every direct-val node A,
+    # compute need_B = exp(exp(A) - T) mod p_level in O(1) and probe `val_seen`!
+    if mitm and level >= 2:
+        p_lm1 = [PRIME_CHAINS[ci][0][level - 1] for ci in range(len(PRIME_CHAINS))]
+        p_lvl = [PRIME_CHAINS[ci][0][level] for ci in range(len(PRIME_CHAINS))]
+        g_lvl = [PRIME_CHAINS[ci][1][level] for ci in range(len(PRIME_CHAINS))]
+
+        for tname, t_lm1 in target_val_lm1.items():
+            if tname in found:
+                continue
+            best: Optional[Tuple[int, str]] = None
+            for sz_a, a_str, _, exp_a_lm1 in val_nodes:
+                stats["mitm_checked"] += 1
+                need_b = tuple(
+                    pow(g_lvl[ci], (exp_a_lm1[ci] - t_lm1[ci]) % p_lm1[ci], p_lvl[ci])
+                    for ci in range(len(PRIME_CHAINS))
+                )
+                hit = val_seen.get(need_b)
+                if hit is not None:
+                    sz_b, b_str = hit
+                    cand_sz = sz_a + sz_b + 1
+                    if best is not None and cand_sz >= best[0]:
+                        continue
+                    cand_expr = f"eml({a_str}, {b_str})"
+                    try:
+                        if equivalent(cand_expr, targets[tname]):
+                            best = (cand_sz, cand_expr)
+                            stats["mitm_hits"] += 1
+                    except (ValueError, DomainSampleError, DiscreteLogBoundaryError):
+                        pass
+            if best is not None:
+                found[tname] = best
 
     return found, stats, all_unique
 
@@ -255,10 +339,10 @@ if __name__ == "__main__":
     dt_pure = (time.perf_counter() - t0) * 1000.0
     f64_pure = count_float64_crashes(uniq_pure, [(2.3,), (5.1,), (8.4,), (11.2,)])
 
-    print("=== Suite A: Pure Odrzywolek {1, x} (<= 4 eml ops, depth-7 chains) ===")
+    print("=== Suite A: Pure Odrzywolek {1, x} (DP<=4 + MITM<=9, depth-7 chains) ===")
     print(
         f"Enumerated: {stats_pure['enumerated']} | Unique: {stats_pure['unique']} | "
-        f"Duplicates pruned: {stats_pure['duplicates_pruned']} | Time: {dt_pure:.1f} ms"
+        f"MITM probes: {stats_pure['mitm_checked']} (hits: {stats_pure['mitm_hits']}) | Time: {dt_pure:.1f} ms"
     )
     print(f"float64 crashes on unique trees: {f64_pure}/{len(uniq_pure)} ({100*f64_pure/len(uniq_pure):.1f}%) vs fpexp: 0%")
     for name, (sz, tree) in sorted(found_pure.items(), key=lambda kv: (kv[1][0], kv[0])):
@@ -269,7 +353,7 @@ if __name__ == "__main__":
     assert equivalent(found_pure["0"][1], "0")
     assert equivalent(found_pure["ln(x)"][1], "log(x)")
 
-    # Suite B: Hardware-friendly {0, 1, x} up to 4 `eml` ops (zero-cost constant 0)
+    # Suite B: Hardware-friendly {0, 1, x} (DP<=3 + MITM<=7)
     targets_hw = {
         "1 - x": "1 - x",
         "1 - ln(x)": "1 - log(x)",
@@ -283,17 +367,18 @@ if __name__ == "__main__":
         "exp(x) - 1": "exp(x) - 1",
         "exp(x) - x": "exp(x) - x",
         "1 - exp(x)": "1 - exp(x)",
-        "softplus_like": "log(1 + exp(x))",
+        "x - exp(1)": "x - exp(1)",
+        "exp(exp(x)) - exp(x)": "exp(exp(x)) - exp(x)",
     }
     t0 = time.perf_counter()
     found_hw, stats_hw, uniq_hw = synthesize_eml(["0", "1", "x"], targets_hw, max_nodes=3, level=7)
     dt_hw = (time.perf_counter() - t0) * 1000.0
     f64_hw = count_float64_crashes(uniq_hw, [(2.3,), (5.1,), (8.4,), (11.2,)])
 
-    print("\n=== Suite B: Hardware {0, 1, x} (<= 3 eml ops, depth-7 chains) ===")
+    print("\n=== Suite B: Hardware {0, 1, x} (DP<=3 + MITM<=7, depth-7 chains) ===")
     print(
         f"Enumerated: {stats_hw['enumerated']} | Unique: {stats_hw['unique']} | "
-        f"Duplicates pruned: {stats_hw['duplicates_pruned']} | Time: {dt_hw:.1f} ms"
+        f"MITM probes: {stats_hw['mitm_checked']} (hits: {stats_hw['mitm_hits']}) | Time: {dt_hw:.1f} ms"
     )
     print(f"float64 crashes on unique trees: {f64_hw}/{len(uniq_hw)} ({100*f64_hw/len(uniq_hw):.1f}%) vs fpexp: 0%")
     for name, (sz, tree) in sorted(found_hw.items(), key=lambda kv: (kv[1][0], kv[0])):
@@ -302,4 +387,31 @@ if __name__ == "__main__":
     assert found_hw["1 - x"][0] == 2
     assert found_hw["1 - ln(x)"][0] == 1
     assert found_hw["exp(1) / x"][0] == 2
+
+    # Suite C: 2-variable {0, 1, x, y} (DP<=3 + MITM<=7)
+    targets_2v = {
+        "x - y": "x - y",
+        "y - x": "y - x",
+        "x + y": "x + y",
+        "x * y": "x * y",
+        "x / y": "x / y",
+        "exp(x) - y": "exp(x) - y",
+        "exp(x) - exp(y)": "exp(x) - exp(y)",
+        "exp(x) / y": "exp(x) / y",
+        "ln(x) - ln(y)": "log(x) - log(y)",
+        "ln(x / y)": "log(x / y)",
+        "exp(x - y)": "exp(x - y)",
+        "1 - x - y": "1 - x - y",
+    }
+    t0 = time.perf_counter()
+    found_2v, stats_2v, uniq_2v = synthesize_eml(["0", "1", "x", "y"], targets_2v, max_nodes=3, level=7)
+    dt_2v = (time.perf_counter() - t0) * 1000.0
+    print("\n=== Suite C: 2-Var {0, 1, x, y} (DP<=3 + MITM<=7, depth-7 chains) ===")
+    print(
+        f"Enumerated: {stats_2v['enumerated']} | Unique: {stats_2v['unique']} | "
+        f"MITM probes: {stats_2v['mitm_checked']} (hits: {stats_2v['mitm_hits']}) | Time: {dt_2v:.1f} ms"
+    )
+    for name, (sz, tree) in sorted(found_2v.items(), key=lambda kv: (kv[1][0], kv[0])):
+        print(f"  [{sz} eml]  {name:18s} = {tree}")
+
     print("\neml_synth.py: ok")
