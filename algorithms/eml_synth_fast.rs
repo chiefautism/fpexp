@@ -1,16 +1,13 @@
-// Native Rust u64 Meet-in-the-Middle EML-tree synthesizer over dual 8-level Cunningham chains.
-// Compile: rustc -O -C target-cpu=native algorithms/eml_synth_fast.rs -o /tmp/eml_synth_fast
+// Native Rust u64 Meet-in-the-Middle EML-tree synthesizer with forward-mode AD mod p
+// and exact ±ln(b) cancellation across `exp(eml(a, b)) = exp(exp(a)) / b`.
 //
-// Zero external crates. Evaluates nested exp/ln trees up to depth 7 completely inside u64/u128
-// with zero NaNs and zero overflows, and searches up to size 2*max_dp + 3 via O(N) MITM:
-//   eml(A, eml(W, 1)) == T  <=>  W == exp(A) - T   (mod p_k)
+// Compile: rustc -O -C target-cpu=native algorithms/eml_synth_fast.rs -o /tmp/eml_synth_fast
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 const LEVELS: usize = 8;
 
-// Dual 8-level u64 Cunningham prime chains (all p_k < 2^55, all p_k ≡ 1 mod 4, p_{k-1} | p_k - 1).
 const P: [[u64; LEVELS]; 2] = [
     [
         1000033,
@@ -141,57 +138,68 @@ impl Env {
     }
 }
 
-// Each node represents:  val = r + cx * ln(x) + cy * ln(y)  (valid at levels `min_lvl..LEVELS`).
-// If `log_known` is true, ln(node) = (log_r, log_cx, log_cy) is also known cleanly.
+// Each node represents:
+//   val = r + cx*ln(x) + cy*ln(y) + log_sign * ln(nodes[log_arg])
+// When `log_sign == 0`, `has_val == true` and `full_val` is exact mod P[ci][lvl].
+// When `log_sign != 0`, `has_val == false` (due to ±ln(A - B)), but:
+//   1) `dx`, `dy` are EXACT forward-mode AD derivatives mod P[ci][lvl]!
+//   2) `exp(node) = exp(r) * x^cx * y^cy * nodes[log_arg]^{log_sign}` is EXACT (`has_val = true`)!
 #[derive(Clone)]
 struct Node {
     size: u8,
     min_lvl: u8,
-    left: i32,  // -1..-4 for leaves ("0","1","x","y")
+    left: i32,
     right: i32,
     r: [[u64; LEVELS]; 2],
     cx: i8,
     cy: i8,
-    log_min_lvl: u8,
-    log_r: [[u64; LEVELS]; 2],
-    log_cx: i8,
-    log_cy: i8,
-    full_val: [[u64; LEVELS]; 2], // r + cx*lx + cy*ly mod P[ci][lvl]
+    log_arg: i32,  // node index with has_val == true, or -1
+    log_sign: i8,  // -1, 0, or +1
+    full_val: [[u64; LEVELS]; 2],
+    dx: [[u64; LEVELS]; 2],
+    dy: [[u64; LEVELS]; 2],
+    // If this node is a pure Exp(w) = eml(w, 1), store `w_idx` so ln(node) = nodes[w_idx]!
+    exp_arg: i32,  // >= 0 if node == eml(nodes[exp_arg], 1), else -1
 }
 
-impl Node {
-    fn compute_full(r: &[[u64; LEVELS]; 2], cx: i8, cy: i8, min_lvl: u8, env: &Env) -> [[u64; LEVELS]; 2] {
-        let mut fv = [[0u64; LEVELS]; 2];
-        for ci in 0..2 {
-            for lvl in (min_lvl as usize)..LEVELS {
-                let m = P[ci][lvl];
-                let mut v = r[ci][lvl];
-                if cx != 0 {
-                    let t = mul_mod(cx.unsigned_abs() as u64, env.lx[ci][lvl], m);
-                    v = if cx > 0 { add_mod(v, t, m) } else { sub_mod(v, t, m) };
-                }
-                if cy != 0 {
-                    let t = mul_mod(cy.unsigned_abs() as u64, env.ly[ci][lvl], m);
-                    v = if cy > 0 { add_mod(v, t, m) } else { sub_mod(v, t, m) };
-                }
-                fv[ci][lvl] = v;
+fn compute_full_val(r: &[[u64; LEVELS]; 2], cx: i8, cy: i8, min_lvl: u8, env: &Env) -> [[u64; LEVELS]; 2] {
+    let mut fv = [[0u64; LEVELS]; 2];
+    for ci in 0..2 {
+        for lvl in (min_lvl as usize)..LEVELS {
+            let m = P[ci][lvl];
+            let mut v = r[ci][lvl];
+            if cx != 0 {
+                let t = mul_mod(cx.unsigned_abs() as u64, env.lx[ci][lvl], m);
+                v = if cx > 0 { add_mod(v, t, m) } else { sub_mod(v, t, m) };
             }
+            if cy != 0 {
+                let t = mul_mod(cy.unsigned_abs() as u64, env.ly[ci][lvl], m);
+                v = if cy > 0 { add_mod(v, t, m) } else { sub_mod(v, t, m) };
+            }
+            fv[ci][lvl] = v;
         }
-        fv
     }
-
-    fn key_at(&self, lvl: usize) -> (u64, u64) {
-        (self.full_val[0][lvl], self.full_val[1][lvl])
-    }
+    fv
 }
 
-fn eval_exp_of(a: &Node, env: &Env) -> Option<(u8, [[u64; LEVELS]; 2])> {
-    // exp(a.r + a.cx*ln(x) + a.cy*ln(y)) = x^{a.cx} * y^{a.cy} * exp(a.r)
-    let new_min = a.min_lvl + 1;
+// Compute exp(a) and its exact derivatives (exp(a)*a.dx, exp(a)*a.dy).
+// Works EVEN when a.log_sign != 0, because exp(±ln(b)) = b^{±1}!
+fn eval_exp_node(
+    a: &Node,
+    nodes: &[Node],
+    env: &Env,
+) -> Option<(u8, [[u64; LEVELS]; 2], [[u64; LEVELS]; 2], [[u64; LEVELS]; 2])> {
+    let mut new_min = a.min_lvl + 1;
+    if a.log_sign != 0 {
+        let b = &nodes[a.log_arg as usize];
+        new_min = new_min.max(b.min_lvl);
+    }
     if new_min as usize >= LEVELS {
         return None;
     }
-    let mut out = [[0u64; LEVELS]; 2];
+    let mut ev = [[0u64; LEVELS]; 2];
+    let mut edx = [[0u64; LEVELS]; 2];
+    let mut edy = [[0u64; LEVELS]; 2];
     for ci in 0..2 {
         for lvl in (new_min as usize)..LEVELS {
             let m = P[ci][lvl];
@@ -204,10 +212,19 @@ fn eval_exp_of(a: &Node, env: &Env) -> Option<(u8, [[u64; LEVELS]; 2])> {
                 let base = if a.cy > 0 { env.y[ci][lvl] } else { env.y_inv[ci][lvl] };
                 v = mul_mod(v, pow_mod(base, a.cy.unsigned_abs() as u64, m), m);
             }
-            out[ci][lvl] = v;
+            if a.log_sign != 0 {
+                let bv = nodes[a.log_arg as usize].full_val[ci][lvl];
+                if bv == 0 {
+                    return None;
+                }
+                v = mul_mod(v, if a.log_sign > 0 { bv } else { inv_mod(bv, m) }, m);
+            }
+            ev[ci][lvl] = v;
+            edx[ci][lvl] = mul_mod(v, a.dx[ci][lvl], m);
+            edy[ci][lvl] = mul_mod(v, a.dy[ci][lvl], m);
         }
     }
-    Some((new_min, out))
+    Some((new_min, ev, edx, edy))
 }
 
 fn format_node(idx: usize, nodes: &[Node]) -> String {
@@ -229,11 +246,8 @@ fn format_node(idx: usize, nodes: &[Node]) -> String {
 }
 
 fn make_target_vals(name: &str, env: &Env) -> ([[u64; LEVELS]; 2], Option<[[u64; LEVELS]; 2]>) {
-    // Returns (T_val at levels 0..7, optional ln(T) at levels 0..7 for pure-Exp targets)
     let mut tv = [[0u64; LEVELS]; 2];
-    let mut ln_tv: Option<[[u64; LEVELS]; 2]> = None;
     let mut lt = [[0u64; LEVELS]; 2];
-
     for ci in 0..2 {
         for lvl in 0..LEVELS {
             let m = P[ci][lvl];
@@ -251,6 +265,7 @@ fn make_target_vals(name: &str, env: &Env) -> ([[u64; LEVELS]; 2], Option<[[u64;
                 "0" => 0,
                 "-1" => m - 1,
                 "2" => 2,
+                "e" => e1,
                 "-x" => sub_mod(0, x, m),
                 "1 - x" => sub_mod(1, x, m),
                 "x - 1" => sub_mod(x, 1, m),
@@ -262,13 +277,13 @@ fn make_target_vals(name: &str, env: &Env) -> ([[u64; LEVELS]; 2], Option<[[u64;
                 "ln(x)" => lx,
                 "1 - ln(x)" => sub_mod(1, lx, m),
                 "exp(-x)" => { lt[ci][lvl] = sub_mod(0, x, m); emx }
+                "1 / (1 - x)" => inv_mod(sub_mod(1, x, m), m),
+                "e / (1 - x)" => if lvl >= 1 { mul_mod(e1, inv_mod(sub_mod(1, x, m), m), m) } else { 0 },
                 "x - y" => sub_mod(x, y, m),
                 "y - x" => sub_mod(y, x, m),
                 "x + y" => add_mod(x, y, m),
                 "x * y" => { lt[ci][lvl] = add_mod(lx, ly, m); mul_mod(x, y, m) }
                 "x / y" => { lt[ci][lvl] = sub_mod(lx, ly, m); mul_mod(x, yi, m) }
-                "ln(x) + ln(y)" => add_mod(lx, ly, m),
-                "ln(x) - ln(y)" => sub_mod(lx, ly, m),
                 "exp(x - y)" => { lt[ci][lvl] = sub_mod(x, y, m); if lvl >= 1 { mul_mod(ex, inv_mod(ey, m), m) } else { 0 } }
                 "exp(x + y)" => { lt[ci][lvl] = add_mod(x, y, m); if lvl >= 1 { mul_mod(ex, ey, m) } else { 0 } }
                 "sigmoid(x)" => if lvl >= 1 { inv_mod(add_mod(1, emx, m), m) } else { 0 },
@@ -276,27 +291,28 @@ fn make_target_vals(name: &str, env: &Env) -> ([[u64; LEVELS]; 2], Option<[[u64;
                     let e2x = mul_mod(ex, ex, m);
                     mul_mod(sub_mod(e2x, 1, m), inv_mod(add_mod(e2x, 1, m), m), m)
                 } else { 0 },
-                "e" => e1,
                 _ => 0,
             };
         }
     }
-    if matches!(name, "x^2" | "1 / x" | "exp(-x)" | "x * y" | "x / y" | "exp(x - y)" | "exp(x + y)") {
-        ln_tv = Some(lt);
-    }
+    let ln_tv = if matches!(name, "x^2" | "1 / x" | "exp(-x)" | "x * y" | "x / y" | "exp(x - y)" | "exp(x + y)") {
+        Some(lt)
+    } else {
+        None
+    };
     (tv, ln_tv)
 }
 
-fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, env: &Env) {
+fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, max_nodes: usize, env: &Env) {
     let t0 = Instant::now();
-    let mut nodes: Vec<Node> = Vec::with_capacity(200_000);
+    let mut nodes: Vec<Node> = Vec::with_capacity(max_nodes.min(100_000));
     let mut by_size: Vec<Vec<usize>> = vec![Vec::new(); max_dp + 1];
-    let mut by_size_log: Vec<Vec<usize>> = vec![Vec::new(); max_dp + 1];
-    let mut seen_l7: HashMap<(u64, u64), usize> = HashMap::with_capacity(200_000);
-    let mut seen_l6: HashMap<(u64, u64), usize> = HashMap::with_capacity(200_000);
-    let mut seen_log_l7: HashMap<(u64, u64), usize> = HashMap::with_capacity(100_000);
+    let mut by_size_val: Vec<Vec<usize>> = vec![Vec::new(); max_dp + 1];
+    let mut seen_val_l7: HashMap<(u64, u64), usize> = HashMap::with_capacity(100_000);
+    let mut seen_val_l6: HashMap<(u64, u64), usize> = HashMap::with_capacity(100_000);
+    // Dedup non-val nodes by (dx_c0, dy_c0, dx_c1, dy_c1, log_sign, log_arg_val_c0)
+    let mut seen_dual: HashMap<(u64, u64, u64, u64, i8, u64), usize> = HashMap::with_capacity(100_000);
 
-    // Precompute targets
     let mut target_data: Vec<(&str, [[u64; LEVELS]; 2], Option<[[u64; LEVELS]; 2]>)> = Vec::new();
     let mut target_by_l7: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
     let mut found: Vec<Option<(usize, String)>> = vec![None; targets.len()];
@@ -307,13 +323,12 @@ fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, env:
         target_data.push((tname, tv, ltv));
     }
 
-    // Add leaves
     for &leaf in leaves {
-        let (code, r_val, lk, lr, lcx, lcy) = match leaf {
-            "0" => (-1, [[0; LEVELS]; 2], false, [[0; LEVELS]; 2], 0, 0),
-            "1" => (-2, [[1; LEVELS]; 2], true, [[0; LEVELS]; 2], 0, 0),
-            "x" => (-3, env.x, true, [[0; LEVELS]; 2], 1, 0),
-            "y" => (-4, env.y, true, [[0; LEVELS]; 2], 0, 1),
+        let (code, r_val, dx_v, dy_v) = match leaf {
+            "0" => (-1, [[0; LEVELS]; 2], [[0; LEVELS]; 2], [[0; LEVELS]; 2]),
+            "1" => (-2, [[1; LEVELS]; 2], [[0; LEVELS]; 2], [[0; LEVELS]; 2]),
+            "x" => (-3, env.x, [[1; LEVELS]; 2], [[0; LEVELS]; 2]),
+            "y" => (-4, env.y, [[0; LEVELS]; 2], [[1; LEVELS]; 2]),
             _ => unreachable!(),
         };
         let n = Node {
@@ -324,125 +339,205 @@ fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, env:
             r: r_val,
             cx: 0,
             cy: 0,
-            log_min_lvl: 0,
-            log_r: lr,
-            log_cx: lcx,
-            log_cy: lcy,
+            log_arg: -1,
+            log_sign: 0,
             full_val: r_val,
+            dx: dx_v,
+            dy: dy_v,
+            exp_arg: -1,
         };
         let idx = nodes.len();
-        let k7 = n.key_at(7);
-        let k6 = n.key_at(6);
-        seen_l7.insert(k7, idx);
-        seen_l6.insert(k6, idx);
-        if lk {
-            seen_log_l7.insert(k7, idx);
-            by_size_log[0].push(idx);
-        }
+        seen_val_l7.insert((r_val[0][7], r_val[1][7]), idx);
+        seen_val_l6.insert((r_val[0][6], r_val[1][6]), idx);
         by_size[0].push(idx);
+        by_size_val[0].push(idx);
         nodes.push(n);
     }
 
     let mut enumerated: u64 = leaves.len() as u64;
     let mut pruned: u64 = 0;
 
-    for sz in 1..=max_dp {
+    'outer: for sz in 1..=max_dp {
         for left_sz in 0..sz {
             let right_sz = sz - 1 - left_sz;
             let left_list = by_size[left_sz].clone();
-            let right_list = by_size_log[right_sz].clone();
+            let right_list = by_size_val[right_sz].clone();
+
             for &ai in &left_list {
-                let Some((exp_min, exp_r)) = eval_exp_of(&nodes[ai], env) else {
+                let Some((exp_min, exp_v, exp_dx, exp_dy)) = eval_exp_node(&nodes[ai], &nodes, env) else {
                     continue;
                 };
-                let a_r = nodes[ai].r;
-                let a_cx = nodes[ai].cx;
-                let a_cy = nodes[ai].cy;
-                let a_min = nodes[ai].min_lvl;
 
                 for &bi in &right_list {
+                    if nodes.len() >= max_nodes {
+                        break 'outer;
+                    }
                     enumerated += 1;
                     let b = &nodes[bi];
+                    // Skip ln(0)
+                    if b.size == 0 && b.left == -1 {
+                        continue;
+                    }
                     let is_b_one = b.size == 0 && b.left == -2;
-                    let new_min = if is_b_one { exp_min } else { exp_min.max(b.log_min_lvl) };
-                    if new_min as usize >= LEVELS {
-                        continue;
-                    }
-                    let mut nr = [[0u64; LEVELS]; 2];
-                    if is_b_one {
-                        nr = exp_r;
-                    } else {
+                    let is_b_x = b.size == 0 && b.left == -3;
+                    let is_b_y = b.size == 0 && b.left == -4;
+
+                    let (new_min, nr, ncx, ncy, n_log_arg, n_log_sign, ndx, ndy, n_exp_arg) = if is_b_one {
+                        (exp_min, exp_v, 0i8, 0i8, -1i32, 0i8, exp_dx, exp_dy, ai as i32)
+                    } else if is_b_x {
+                        let mut dx = [[0u64; LEVELS]; 2];
                         for ci in 0..2 {
-                            for lvl in (new_min as usize)..LEVELS {
-                                nr[ci][lvl] = sub_mod(exp_r[ci][lvl], b.log_r[ci][lvl], P[ci][lvl]);
+                            for lvl in (exp_min as usize)..LEVELS {
+                                dx[ci][lvl] = sub_mod(exp_dx[ci][lvl], env.x_inv[ci][lvl], P[ci][lvl]);
                             }
                         }
-                    }
-                    let ncx = if is_b_one { 0 } else { -b.log_cx };
-                    let ncy = if is_b_one { 0 } else { -b.log_cy };
-                    let fv = Node::compute_full(&nr, ncx, ncy, new_min, env);
-                    let k7 = (fv[0][7], fv[1][7]);
-                    if seen_l7.contains_key(&k7) {
-                        pruned += 1;
-                        continue;
-                    }
-                    let idx = nodes.len();
-                    seen_l7.insert(k7, idx);
-                    if new_min <= 6 {
-                        seen_l6.entry((fv[0][6], fv[1][6])).or_insert(idx);
-                    }
-                    if is_b_one {
-                        seen_log_l7.insert(k7, idx);
-                        by_size_log[sz].push(idx);
-                    }
-                    if let Some(tlist) = target_by_l7.get(&k7) {
-                        for &ti in tlist {
-                            if found[ti].is_none() {
-                                found[ti] = Some((sz, format!(
-                                    "eml({}, {})",
-                                    format_node(ai, &nodes),
-                                    format_node(bi, &nodes)
-                                )));
+                        (exp_min, exp_v, -1, 0, -1, 0, dx, exp_dy, -1)
+                    } else if is_b_y {
+                        let mut dy = [[0u64; LEVELS]; 2];
+                        for ci in 0..2 {
+                            for lvl in (exp_min as usize)..LEVELS {
+                                dy[ci][lvl] = sub_mod(exp_dy[ci][lvl], env.y_inv[ci][lvl], P[ci][lvl]);
                             }
                         }
-                    }
-                    let node = Node {
-                        size: sz as u8,
-                        min_lvl: new_min,
-                        left: ai as i32,
-                        right: bi as i32,
-                        r: nr,
-                        cx: ncx,
-                        cy: ncy,
-                        log_min_lvl: if is_b_one { a_min } else { 0 },
-                        log_r: if is_b_one { a_r } else { [[0; LEVELS]; 2] },
-                        log_cx: if is_b_one { a_cx } else { 0 },
-                        log_cy: if is_b_one { a_cy } else { 0 },
-                        full_val: fv,
+                        (exp_min, exp_v, 0, -1, -1, 0, exp_dx, dy, -1)
+                    } else if b.exp_arg >= 0 {
+                        // b == eml(w, 1) = exp(w) => ln(b) == w!
+                        let w = &nodes[b.exp_arg as usize];
+                        let nm = exp_min.max(w.min_lvl);
+                        if nm as usize >= LEVELS {
+                            continue;
+                        }
+                        let mut r = [[0u64; LEVELS]; 2];
+                        let mut dx = [[0u64; LEVELS]; 2];
+                        let mut dy = [[0u64; LEVELS]; 2];
+                        for ci in 0..2 {
+                            for lvl in (nm as usize)..LEVELS {
+                                let m = P[ci][lvl];
+                                r[ci][lvl] = sub_mod(exp_v[ci][lvl], w.r[ci][lvl], m);
+                                dx[ci][lvl] = sub_mod(exp_dx[ci][lvl], w.dx[ci][lvl], m);
+                                dy[ci][lvl] = sub_mod(exp_dy[ci][lvl], w.dy[ci][lvl], m);
+                            }
+                        }
+                        (nm, r, -w.cx, -w.cy, w.log_arg, -w.log_sign, dx, dy, -1)
+                    } else {
+                        // General b with has_val == true: eml(a, b) = exp(a) - ln(b)!
+                        // Value is unknown (log_sign = -1, log_arg = bi), but AD derivatives are EXACT,
+                        // and later exp(node) = exp(exp(a)) / b cancels ln(b) cleanly!
+                        let nm = exp_min.max(b.min_lvl);
+                        if nm as usize >= LEVELS {
+                            continue;
+                        }
+                        let mut dx = [[0u64; LEVELS]; 2];
+                        let mut dy = [[0u64; LEVELS]; 2];
+                        let mut zero_b = false;
+                        for ci in 0..2 {
+                            for lvl in (nm as usize)..LEVELS {
+                                let m = P[ci][lvl];
+                                let bv = b.full_val[ci][lvl];
+                                if bv == 0 {
+                                    zero_b = true;
+                                    break;
+                                }
+                                let bi_mod = inv_mod(bv, m);
+                                dx[ci][lvl] = sub_mod(exp_dx[ci][lvl], mul_mod(b.dx[ci][lvl], bi_mod, m), m);
+                                dy[ci][lvl] = sub_mod(exp_dy[ci][lvl], mul_mod(b.dy[ci][lvl], bi_mod, m), m);
+                            }
+                            if zero_b { break; }
+                        }
+                        if zero_b {
+                            continue;
+                        }
+                        (nm, exp_v, 0, 0, bi as i32, -1, dx, dy, -1)
                     };
-                    by_size[sz].push(idx);
-                    nodes.push(node);
+
+                    let has_val = n_log_sign == 0;
+                    if has_val {
+                        let fv = compute_full_val(&nr, ncx, ncy, new_min, env);
+                        let k7 = (fv[0][7], fv[1][7]);
+                        if seen_val_l7.contains_key(&k7) {
+                            pruned += 1;
+                            continue;
+                        }
+                        let idx = nodes.len();
+                        seen_val_l7.insert(k7, idx);
+                        if new_min <= 6 {
+                            seen_val_l6.entry((fv[0][6], fv[1][6])).or_insert(idx);
+                        }
+                        if let Some(tlist) = target_by_l7.get(&k7) {
+                            for &ti in tlist {
+                                if found[ti].is_none() {
+                                    found[ti] = Some((sz, format!(
+                                        "eml({}, {})",
+                                        format_node(ai, &nodes),
+                                        format_node(bi, &nodes)
+                                    )));
+                                }
+                            }
+                        }
+                        by_size[sz].push(idx);
+                        by_size_val[sz].push(idx);
+                        nodes.push(Node {
+                            size: sz as u8,
+                            min_lvl: new_min,
+                            left: ai as i32,
+                            right: bi as i32,
+                            r: nr,
+                            cx: ncx,
+                            cy: ncy,
+                            log_arg: -1,
+                            log_sign: 0,
+                            full_val: fv,
+                            dx: ndx,
+                            dy: ndy,
+                            exp_arg: n_exp_arg,
+                        });
+                    } else {
+                        let dk = (
+                            ndx[0][7],
+                            ndy[0][7],
+                            ndx[1][7],
+                            ndy[1][7],
+                            n_log_sign,
+                            nodes[n_log_arg as usize].full_val[0][7],
+                        );
+                        if seen_dual.contains_key(&dk) {
+                            pruned += 1;
+                            continue;
+                        }
+                        let idx = nodes.len();
+                        seen_dual.insert(dk, idx);
+                        by_size[sz].push(idx);
+                        nodes.push(Node {
+                            size: sz as u8,
+                            min_lvl: new_min,
+                            left: ai as i32,
+                            right: bi as i32,
+                            r: nr,
+                            cx: ncx,
+                            cy: ncy,
+                            log_arg: n_log_arg,
+                            log_sign: n_log_sign,
+                            full_val: [[0; LEVELS]; 2],
+                            dx: ndx,
+                            dy: ndy,
+                            exp_arg: -1,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Precompute exp(A) at level 6 for all DP nodes A with min_lvl <= 5
+    // Precompute exp(A) at level 6 for ALL nodes A (including has_val == false with ±ln(b)!)
     let mut exp_a_l6: Vec<(usize, u64, u64)> = Vec::with_capacity(nodes.len());
     for (ai, a) in nodes.iter().enumerate() {
-        if a.min_lvl <= 5 {
-            if let Some((emin, er)) = eval_exp_of(a, env) {
-                if emin <= 6 {
-                    exp_a_l6.push((ai, er[0][6], er[1][6]));
-                }
+        if let Some((emin, ev, _, _)) = eval_exp_node(a, &nodes, env) {
+            if emin <= 6 {
+                exp_a_l6.push((ai, ev[0][6], ev[1][6]));
             }
         }
     }
 
-    // O(N) Meet-in-the-Middle pass:
-    //   1) eml(A, B) == T               <=>  B == exp(exp(A) - T)   (up to size 2*max_dp + 1)
-    //   2) eml(A, eml(W, 1)) == T       <=>  W == exp(A) - T        (up to size 2*max_dp + 2)
-    //   3) eml(eml(A, eml(W, 1)), 1) == T (when T = exp(U)) <=> W == exp(A) - U (up to size 2*max_dp + 3!)
     let mut mitm_probes: u64 = 0;
     let mut mitm_hits: u64 = 0;
 
@@ -460,19 +555,8 @@ fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, env:
             let w0 = sub_mod(ea0, t0, P[0][6]);
             let w1 = sub_mod(ea1, t1, P[1][6]);
 
-            // Pattern 1: eml(A, B) where B has known log
-            let nb0 = pow_mod(G[0][7], w0, P[0][7]);
-            let nb1 = pow_mod(G[1][7], w1, P[1][7]);
-            if let Some(&bi) = seen_log_l7.get(&(nb0, nb1)) {
-                let csz = sz_a + nodes[bi].size as usize + 1;
-                if best.as_ref().map_or(true, |b| csz < b.0) {
-                    best = Some((csz, format!("eml({}, {})", format_node(ai, &nodes), format_node(bi, &nodes))));
-                    mitm_hits += 1;
-                }
-            }
-
-            // Pattern 2: eml(A, eml(W, 1)) == exp(A) - W == T
-            if let Some(&wi) = seen_l6.get(&(w0, w1)) {
+            // Pattern 1: eml(A, eml(W, 1)) == exp(A) - W == T
+            if let Some(&wi) = seen_val_l6.get(&(w0, w1)) {
                 let csz = sz_a + nodes[wi].size as usize + 2;
                 if best.as_ref().map_or(true, |b| csz < b.0) {
                     best = Some((csz, format!("eml({}, eml({}, 1))", format_node(ai, &nodes), format_node(wi, &nodes))));
@@ -480,24 +564,23 @@ fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, env:
                 }
             }
 
-            // Pattern 3: for pure-Exp targets T = exp(U), eml(eml(A, eml(W, 1)), 1) == T
+            // Pattern 2: eml(A, 1) == exp(A) == T (covers exp(±ln(b)) cancellations at size sz_a + 1!)
+            if ea0 == t0 && ea1 == t1 {
+                let csz = sz_a + 1;
+                if best.as_ref().map_or(true, |b| csz < b.0) {
+                    best = Some((csz, format!("eml({}, 1)", format_node(ai, &nodes))));
+                    mitm_hits += 1;
+                }
+            }
+
+            // Pattern 3: pure-Exp targets T = exp(U) => eml(eml(A, eml(W, 1)), 1) == T
             if let Some(u) = ltv {
                 let uw0 = sub_mod(ea0, u[0][6], P[0][6]);
                 let uw1 = sub_mod(ea1, u[1][6], P[1][6]);
-                if let Some(&wi) = seen_l6.get(&(uw0, uw1)) {
+                if let Some(&wi) = seen_val_l6.get(&(uw0, uw1)) {
                     let csz = sz_a + nodes[wi].size as usize + 3;
                     if best.as_ref().map_or(true, |b| csz < b.0) {
                         best = Some((csz, format!("eml(eml({}, eml({}, 1)), 1)", format_node(ai, &nodes), format_node(wi, &nodes))));
-                        mitm_hits += 1;
-                    }
-                }
-                // Also eml(eml(A, B), 1) == exp(U)
-                let unb0 = pow_mod(G[0][7], uw0, P[0][7]);
-                let unb1 = pow_mod(G[1][7], uw1, P[1][7]);
-                if let Some(&bi) = seen_log_l7.get(&(unb0, unb1)) {
-                    let csz = sz_a + nodes[bi].size as usize + 2;
-                    if best.as_ref().map_or(true, |b| csz < b.0) {
-                        best = Some((csz, format!("eml(eml({}, {}), 1)", format_node(ai, &nodes), format_node(bi, &nodes))));
                         mitm_hits += 1;
                     }
                 }
@@ -509,11 +592,13 @@ fn run_suite(title: &str, leaves: &[&str], targets: &[&str], max_dp: usize, env:
     }
 
     let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("=== {} (DP<={}, MITM<={}, depth-7 u64 chains) ===", title, max_dp, 2 * max_dp + 3);
+    println!("=== {} (DP<={}, MITM<={}, AD+ln(A-B) enabled) ===", title, max_dp, 2 * max_dp + 3);
     println!(
-        "Enumerated: {} | Unique: {} | Pruned: {} | MITM probes: {} (hits: {}) | Time: {:.1} ms",
+        "Enumerated: {} | Unique: {} (val: {}, dual: {}) | Pruned: {} | MITM: {} (hits: {}) | Time: {:.1} ms",
         enumerated,
         nodes.len(),
+        seen_val_l7.len(),
+        seen_dual.len(),
         pruned,
         mitm_probes,
         mitm_hits,
@@ -536,24 +621,16 @@ fn main() {
     let env = Env::new();
 
     run_suite(
-        "Suite A: Pure Odrzywolek {1, x}",
-        &["1", "x"],
-        &[
-            "0", "-1", "2", "e", "ln(x)", "-ln(x)", "1 - ln(x)",
-            "1 - x", "x - 1", "x + 1", "-x", "2 * x", "x^2", "1 / x", "exp(-x)",
-        ],
-        6,
-        &env,
-    );
-
-    run_suite(
         "Suite B: Hardware {0, 1, x}",
         &["0", "1", "x"],
         &[
             "-1", "2", "ln(x)", "-ln(x)", "1 - ln(x)",
-            "1 - x", "x - 1", "x + 1", "-x", "2 * x", "x^2", "1 / x", "exp(-x)",
+            "1 - x", "x - 1", "x + 1", "-x", "2 * x", "x^2",
+            "1 / x", "exp(-x)", "1 / (1 - x)", "e / (1 - x)",
+            "sigmoid(x)", "tanh(x)",
         ],
         6,
+        250_000,
         &env,
     );
 
@@ -561,10 +638,11 @@ fn main() {
         "Suite C: 2-Var {0, 1, x, y}",
         &["0", "1", "x", "y"],
         &[
-            "x - y", "y - x", "x + y", "x * y", "x / y",
-            "ln(x) + ln(y)", "ln(x) - ln(y)", "exp(x - y)", "exp(x + y)",
+            "-x", "x - y", "y - x", "x + y", "x * y", "x / y",
+            "exp(x - y)", "exp(x + y)",
         ],
         5,
+        250_000,
         &env,
     );
 }
